@@ -1,16 +1,19 @@
 # Iron Requiem · Kriegsbanden-Arena
 
 Ein Auto-Battler für Tablets im Browser: acht Kriegsherren, eine gemeinsame Taverne, automatische Kämpfe.
-Düsteres Sci-Fi mit gotischen Kathedralen-Schmieden, Neon und Messing. Spielmechanik im Stil des
-Auto-Battler-Genres, Welt, Namen, Karten und Bilder sind eigene.
+Düsteres Sci-Fi mit gotischen Kathedralen-Schmieden, Neon und Messing. Auf dem Tisch stehen echte
+3D-Figuren wie Tabletop-Miniaturen: Karten in der Hand, Figuren auf dem Brett. Spielmechanik im Stil des
+Auto-Battler-Genres, Welt, Namen, Karten, Figuren und Bilder sind eigene.
 
 **Spielen:** https://marcelweissgerberit.github.io/battle/
 
 ## So läuft eine Partie
 
 - Du wählst einen von drei Helden, sieben KI-Gegner treten mit an. Jeder startet mit 30 Leben.
-- **Taverne:** Oben stehen die Diener des Quartiermeisters auf acht Sechseck-Plätzen. Ziehen nach unten kauft (3 Gold),
-  ziehen aus der Hand auf die eigene Reihe spielt aus, ziehen nach oben verkauft (1 Gold). Antippen zeigt Details.
+- **Taverne:** Hinten stehen die Figuren des Quartiermeisters als Hologramme auf acht Sechseck-Plätzen. Ziehen nach
+  vorn kauft (3 Gold) und stellt die Figur gleich auf, ziehen in die Hand kauft nur. Karten aus der Hand zieht man
+  auf die eigene Reihe, dort wird die Figur aufgestellt. Eigene Figuren nach hinten ziehen verkauft sie (1 Gold).
+  Antippen zeigt Details mit drehbarer 3D-Figur. Oben links erklärt eine Tipp-Box, was gerade möglich ist.
 - **Gold:** 3 in Runde 1, danach +1 pro Runde bis 10. *Neu* zieht ein frisches Angebot (1 Gold), *Stase* friert es ein.
 - **Stufen:** Die Medaille hebt die Tavernenstufe (I–VI). Der Preis sinkt jede Runde um 1.
 - **Dreier:** Drei gleiche Diener werden golden (doppelte Werte und Wirkung) und bringen Kriegsbeute.
@@ -37,7 +40,9 @@ Jeder Push auf `main` baut die Seite und veröffentlicht sie über GitHub Pages 
 | Ordner | Inhalt |
 | --- | --- |
 | `src/engine/` | Spielregeln ohne Oberfläche: Daten, Effekte, Taverne, Kampf, KI |
-| `src/ui/` | Bühne, Diener-Darstellung, Kampfwiedergabe, Partikel, Sound |
+| `src/ui/` | Bühne, HUD, Kampfwiedergabe, Partikel, Sound |
+| `src/ui/board3d.js` | three.js: Figuren, Schatten, Hologramme, Schutzfeld-Kuppeln, animierte Neonbänder |
+| `src/ui/camera.json` | gemeinsame Kamera für Blender-Tisch und three.js (pixelgenau gleich) |
 | `public/assets/` | fertige Bilder, Musik, Intro-Video, Blender-Renderings |
 | `tools/art/` | Prompts und Skripte für die Higgsfield-Bilder |
 | `tools/blender/` | Blender-Skripte für Spieltisch, Rahmen, Knöpfe, Logo |
@@ -47,11 +52,16 @@ Jeder Push auf `main` baut die Seite und veröffentlicht sie über GitHub Pages 
 - **Higgsfield:** 62 Illustrationen mit GPT Image 2.6 (Diener, Helden, Quartiermeister, Titelbild, Tisch-Textur),
   das 10-Sekunden-Intro mit Seedance 2.5 aus dem Titelbild, drei Musikstücke mit ElevenLabs Music.
   Prompts: `tools/art/prompts.mjs`.
-- **Blender 4.4 (Cycles):** Spieltisch mit 2 × 8 Sechseck-Sockeln und Neonleisten (Taverne und Kampf),
-  Diener- und Heldenrahmen, Wertsteine, Münze, Knöpfe, Kartenrahmen und das 3D-Logo.
+- **Higgsfield + Meshy:** Für jede der 48 Figuren macht GPT Image 2.6 aus dem Kartenbild eine freigestellte
+  Miniatur-Vorlage (`tools/art/figures.mjs`), Meshy 7 baut daraus das texturierte 3D-Modell.
+- **Blender 4.4 (Cycles):** Spieltisch in Perspektive mit 2 × 8 Sechseck-Sockeln und Neonleisten (Taverne und Kampf),
+  gerendert aus derselben Kamera wie im Browser; jede Meshy-Figur bekommt einen Sechseck-Sockel in Volksfarbe,
+  wird nach Tavernenstufe skaliert, auf 7.000 Dreiecke und 512er-Textur reduziert und mit Draco gepackt
+  (rund 190 KB je Figur). Dazu Helden- und Kartenrahmen, Wertsteine, Münze, Knöpfe und das 3D-Logo.
 
 ```bash
-Blender -b --factory-startup -P tools/blender/board.py -- assets-src/render assets-src/art/misc__table.png
+Blender -b --factory-startup -P tools/blender/board3d.py -- assets-src/render assets-src/art/misc__table.png
+Blender -b --factory-startup -P tools/blender/figures.py -- assets-src/meshy public/assets/fig
 Blender -b --factory-startup -P tools/blender/ui_assets.py -- public/assets/ui
 ```
 
