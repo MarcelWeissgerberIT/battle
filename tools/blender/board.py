@@ -27,9 +27,9 @@ FRONT = 401
 SLOT = 170
 HEX_R = 86.6
 KEEPER = (888, 84)
-HERO = (888, 735)
-POWER = (1015, 745)
-FIGHT = (1430, 745)
+HERO = (888, 718)
+POWER = (1015, 728)
+FIGHT = (1430, 728)
 MEDAL = (700, 84)
 REROLL = (1075, 84)
 FREEZE = (1170, 84)
@@ -190,19 +190,19 @@ def build(variant):
     fight_in = [P(fx - 156, fy), P(fx - 117, fy - 55), P(fx + 117, fy - 55), P(fx + 156, fy), P(fx + 117, fy + 55),
                 P(fx - 117, fy + 55)]
     poly_ring('FightPad', fight_out, fight_in, 0, 0.09, IRON(), bevel=0.012)
-    poly_ring('Tray', rectp(290, 826, 1486, 1014, 26), rectp(304, 840, 1472, 1014, 20), 0, 0.08, IRON(), bevel=0.014)
-    prism('TrayFloor', rectp(304, 840, 1472, 1014, 20), 0, 0.02, glass_dark('TrayGlass', (0.008, 0.007, 0.006), rough=0.4),
+    poly_ring('Tray', rectp(290, 796, 1486, 1014, 26), rectp(304, 810, 1472, 1014, 20), 0, 0.08, IRON(), bevel=0.014)
+    prism('TrayFloor', rectp(304, 810, 1472, 1014, 20), 0, 0.02, glass_dark('TrayGlass', (0.008, 0.007, 0.006), rough=0.4),
           bevel=0)
-    prism('TrayNeon', rectp(320, 842, 1456, 845), 0.02, 0.085, emissive('TN', b_col, 2.5), bevel=0)
+    prism('TrayNeon', rectp(320, 812, 1456, 815), 0.02, 0.085, emissive('TN', b_col, 2.5), bevel=0)
     # Goldanzeige
-    poly_ring('GoldPad', hexp(52, 690, 745, False), hexp(45, 690, 745, False), 0, 0.09, IRON(), bevel=0.01)
+    poly_ring('GoldPad', hexp(52, 690, 728, False), hexp(45, 690, 728, False), 0, 0.09, IRON(), bevel=0.01)
 
     # Lüftungsgitter in den unteren Ecken
     for x0 in (196, 1500):
         for k in range(9):
-            y = 846 + k * 16
-            prism('Vent', rectp(x0, y, x0 + 78, y + 8, 3), 0, 0.05, IRON(), bevel=0.004)
-        prism('VentGlow', rectp(x0 + 4, 842, x0 + 74, 990), -0.005, 0.0, emissive('VG', b_col, 0.5), bevel=0)
+            y = 816 + k * 18
+            prism('Vent', rectp(x0, y, x0 + 78, y + 9, 3), 0, 0.05, IRON(), bevel=0.004)
+        prism('VentGlow', rectp(x0 + 4, 812, x0 + 74, 990), -0.005, 0.0, emissive('VG', b_col, 0.5), bevel=0)
 
     # Kabelstränge
     for pts in ([(176, 300), (190, 330), (190, 470), (176, 500)], [(1600, 200), (1586, 260), (1586, 600), (1600, 650)],

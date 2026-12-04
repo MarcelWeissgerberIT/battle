@@ -1,6 +1,6 @@
 // Einstellungen, im Browser gespeichert.
 const KEY = 'ironreq-settings';
-const DEFAULTS = { music: 0.6, sfx: 0.8, speed: 1, timer: false, introSeen: false };
+const DEFAULTS = { music: 0.6, sfx: 0.8, speed: 1, timer: false, tips: true, introSeen: false };
 
 export const settings = { ...DEFAULTS, ...safeLoad() };
 

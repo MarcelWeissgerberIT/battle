@@ -1,19 +1,18 @@
-// Spielansicht: Taverne (Rekrutierung) und Wiedergabe der Kämpfe.
+// Spielansicht: 3D-Tisch mit Figuren (three.js), Handkarten und HUD als DOM, Kampf-Wiedergabe.
 import * as E from '../engine/game.js';
 import { aiTurn } from '../engine/ai.js';
-import { HERO_BY_ID, MAX_BOARD, MAX_HAND, TRIBES, UNIT_BY_ID } from '../engine/data.js';
+import { BUY_COST, HERO_BY_ID, MAX_BOARD, MAX_HAND, TRIBES, UNIT_BY_ID } from '../engine/data.js';
 import { unitText } from '../engine/core.js';
 import {
-  CARD_H, CARD_W, FIGHT, FREEZE, GOLD, HAND_Y, HERO, KEEPER, MEDAL, POWER, REROLL, ROMAN, ROW_A, ROW_B, TOKEN_H,
-  TOKEN_W, handXs, insertIndex, rowXs, slotX,
+  CARD_H, CARD_W, FIGHT, FREEZE, GOLD, HAND_Y, HERO, KEEPER, MEDAL, POWER, REROLL, ROMAN, ROW_A, ROW_B, handXs,
+  insertIndex, rowXs,
 } from './layout.js';
-import { art, keywordHelp, makeCard, makeToken, richText, svg, ui, updateCard, updateToken } from './units.js';
+import { ICONS, art, keywordHelp, makeCard, richText, svg, ui, updateCard } from './units.js';
+import { Board3D, FigureViewer, preload } from './board3d.js';
 import { playMusic, sfx } from './audio.js';
 import { saveGame, settings } from './settings.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// Animationen nie länger als nötig abwarten (im Hintergrund laufen sie nicht weiter)
-const settle = (anim, ms) => Promise.race([anim.finished.catch(() => {}), sleep(ms + 60)]);
 const KEEPER_LINES = [
   'Frische Ware aus den Schmieden.',
   'Für Gold kämpft hier jeder.',
@@ -21,15 +20,75 @@ const KEEPER_LINES = [
   'Kauf, Kommandant. Die Front wartet nicht.',
   'Alles geprüft. Fast alles.',
   'Ein Dreier bringt Beute. Nur so ein Gedanke.',
-  'Diese Woche im Angebot: Verdammnis.',
 ];
+const SELL_Y = 330; // Tisch-y: darüber wird verkauft
+const BOARD_Y0 = 420; // Tisch-y-Band der eigenen Reihe
+const BOARD_Y1 = 700;
+
+function badgeList(u) {
+  const d = UNIT_BY_ID[u.id];
+  const b = [];
+  if (u.kw.taunt) b.push('taunt');
+  if (u.kw.shield) b.push('shieldk');
+  if (u.kw.venom) b.push('venom');
+  if (u.kw.windfury) b.push('windfury');
+  if (u.kw.reborn) b.push('reborn');
+  for (const t of d.tags || []) if (['deathrattle', 'trigger', 'soc', 'aura', 'battlecry'].includes(t)) b.push(t);
+  if (d.kw?.includes('magnetic')) b.push('magnetic');
+  return b;
+}
+
+function makeFigEl(u) {
+  const d = UNIT_BY_ID[u.id];
+  const el = document.createElement('div');
+  el.className = `u fig tribe-${d.tribe}`;
+  el.dataset.uid = u.uid;
+  el.style.setProperty('--tribe', TRIBES[d.tribe].color);
+  el.innerHTML = `
+    <div class="f-hit"></div>
+    <div class="f-tier"></div>
+    <div class="gem atk"><img src="${ui('gem_atk.png')}" alt="" draggable="false"><span></span></div>
+    <div class="gem hp"><img src="${ui('gem_hp.png')}" alt="" draggable="false"><span></span></div>
+    <div class="f-badges"></div>
+    <div class="f-price"><img src="${ui('coin.png')}" alt="" draggable="false"><span>${BUY_COST}</span></div>`;
+  el._s = {};
+  return el;
+}
+
+function updateFigEl(el, u, o = {}) {
+  const d = UNIT_BY_ID[u.id];
+  const s = el._s;
+  const pop = (gem, up) => {
+    gem.classList.remove('up', 'down');
+    void gem.offsetWidth;
+    gem.classList.add(up ? 'up' : 'down');
+  };
+  if (s.atk !== u.atk) {
+    if (s.atk != null) pop(el.querySelector('.gem.atk'), u.atk > s.atk);
+    el.querySelector('.gem.atk span').textContent = u.atk;
+    s.atk = u.atk;
+  }
+  if (s.hp !== u.hp) {
+    if (s.hp != null) pop(el.querySelector('.gem.hp'), u.hp > s.hp);
+    el.querySelector('.gem.hp span').textContent = u.hp;
+    s.hp = u.hp;
+  }
+  el.classList.toggle('hurt', !!(o.maxHp && u.hp < o.maxHp));
+  el.classList.toggle('golden', !!u.golden);
+  const b = badgeList(u).join(',');
+  if (s.b !== b) {
+    el.querySelector('.f-badges').innerHTML = b ? b.split(',').map((n) => `<i class="bd bd-${n}">${svg(n)}</i>`).join('') : '';
+    s.b = b;
+  }
+  el.querySelector('.f-tier').textContent = ROMAN[d.tier];
+}
 
 export class GameView {
   constructor(app, G) {
     this.app = app;
     this.G = G;
     this.me = G.players[0];
-    this.els = new Map();
+    this.recs = new Map();
     this.hints = new Map();
     this.mode = 'recruit';
     this.busy = false;
@@ -38,63 +97,60 @@ export class GameView {
     this.root.className = 'screen';
     this.build();
     app.stage.appendChild(this.root);
+    this.board = new Board3D(this.$('.g-3d'));
+    this.board.resize(app.scale);
+    this.board.onFrame = () => this.sync();
+    app.onResize = (s) => this.board.resize(s);
     this.fx = app.fx;
+    preload(['larve', 'splitterdrohne', ...this.me.shop.map((u) => u.id), ...this.me.board.map((u) => u.id)]);
     this.enterRecruit(true);
   }
 
   destroy() {
     clearInterval(this.timerId);
+    this.viewer?.destroy();
+    this.board.destroy();
+    this.app.onResize = null;
     this.root.remove();
+  }
+
+  $(s) {
+    return this.root.querySelector(s);
   }
 
   // ---------- Aufbau ----------
   build() {
     const r = this.root;
-    const sweeps = [];
-    for (const [y, c, d, rev] of [[ROW_A - 104, 'var(--rowa)', 0, false], [ROW_A + 98, 'var(--rowa)', -2.1, true],
-      [ROW_B - 104, '#ff8a2a', -1, true], [ROW_B + 98, '#ff8a2a', -3, false]]) {
-      sweeps.push(`<div class="sweep ${rev ? 'rev' : ''}" style="top:${y}px;--c:${c};--d:${d}s"></div>`);
-    }
-    const socks = [];
-    for (const [cy, c, row] of [[ROW_A, 'var(--rowa)', 'a'], [ROW_B, '#ff8a2a', 'b']]) {
-      for (let i = 0; i < 8; i++) {
-        const x = slotX(i);
-        const R = 90;
-        const pts = Array.from({ length: 6 }, (_, k) => {
-          const a = Math.PI / 2 + (k * Math.PI) / 3;
-          return `${(x + R * Math.cos(a)).toFixed(1)},${(cy + R * Math.sin(a)).toFixed(1)}`;
-        }).join(' ');
-        socks.push(`<polygon class="sock" data-row="${row}" data-i="${i}" points="${pts}" style="--c:${c};--d:${(-i * 0.45).toFixed(2)}s"/>`);
-      }
-    }
     r.innerHTML = `
-      <div class="g-bg"><img class="bg-tavern" src="./assets/board_tavern.jpg" alt=""><img class="bg-combat" src="./assets/board_combat.jpg" alt=""></div>
-      <div class="g-neon" style="--rowa:#3fd6ff">${sweeps.join('')}<div class="frontline"></div><svg viewBox="0 0 1600 1000">${socks.join('')}</svg></div>
+      <div class="g-bg"><img class="bg-tavern" src="./assets/board3d_tavern.jpg" alt=""><img class="bg-combat" src="./assets/board3d_combat.jpg" alt=""></div>
+      <canvas class="g-3d" width="1600" height="1000"></canvas>
+      <div class="g-plates"><div class="pl-lb"></div><div class="pl-head"></div><div class="pl-tray"></div></div>
       <div class="g-lb"></div>
       <div class="g-head">
-        <div class="medal recruit-only" data-act="upgrade" style="left:${MEDAL[0] - 56}px;top:${MEDAL[1] - 56}px"><img src="${ui('medal.png')}" alt=""><div class="num"></div><div class="up">${svg('up')}<span></span></div></div>
-        <div class="hexport keeper" style="left:${KEEPER[0] - 60.5}px;top:${KEEPER[1] - 70}px"><div class="hp-art"></div><img class="hp-frame" src="${ui('hero_frame.png')}" alt=""><div class="hp-gem hidden"><img src="${ui('gem_hp.png')}" alt=""><span></span></div></div>
-        <div class="hexbtn recruit-only" data-act="reroll" style="left:${REROLL[0] - 49.5}px;top:${REROLL[1] - 49.5}px"><img src="${ui('btn_hex.png')}" alt="">${svg('reroll')}<div class="cost">1</div><div class="lbl">Neu</div></div>
-        <div class="hexbtn freeze recruit-only" data-act="freeze" style="left:${FREEZE[0] - 49.5}px;top:${FREEZE[1] - 49.5}px"><img src="${ui('btn_hex.png')}" alt="">${svg('freeze')}<div class="lbl">Stase</div></div>
+        <div class="medal recruit-only" data-act="upgrade" style="left:${MEDAL[0] - 56}px;top:${MEDAL[1] - 64}px"><img src="${ui('medal.png')}" alt=""><div class="num"></div><div class="mlabel"><span>AUFWERTEN</span><b><img src="${ui('coin.png')}" alt=""><i></i></b></div></div>
+        <div class="hexport keeper" style="left:${KEEPER[0] - 60.5}px;top:${KEEPER[1] - 78}px"><div class="hp-art"></div><img class="hp-frame" src="${ui('hero_frame.png')}" alt=""><div class="hp-gem hidden"><img src="${ui('gem_hp.png')}" alt=""><span></span></div><div class="hp-name">Quartiermeister</div></div>
+        <div class="hexbtn recruit-only" data-act="reroll" style="left:${REROLL[0] - 49.5}px;top:${REROLL[1] - 62}px"><img src="${ui('btn_hex.png')}" alt="">${svg('reroll')}<div class="cost">1</div><div class="lbl">NEU</div></div>
+        <div class="hexbtn freeze recruit-only" data-act="freeze" style="left:${FREEZE[0] - 49.5}px;top:${FREEZE[1] - 62}px"><img src="${ui('btn_hex.png')}" alt="">${svg('freeze')}<div class="lbl">EINFRIEREN</div></div>
         <div class="speech"></div>
         <div class="turnlabel"></div>
         <div class="iconbtn" data-act="menu" style="left:1516px;top:16px">${svg('gear')}</div>
       </div>
+      <div class="coach"><span class="ct"></span><button class="ghostbtn" data-act="cancel">Abbrechen</button></div>
       <div class="g-hud">
-        <div class="goldbox recruit-only"><img src="${ui('coin.png')}" alt=""><span class="v"></span><span class="m"></span></div>
-        <div class="hexport hero" style="left:${HERO[0] - 60.5}px;top:${HERO[1] - 70}px"><div class="hp-art"></div><img class="hp-frame" src="${ui('hero_frame.png')}" alt=""><div class="hp-gem"><img src="${ui('gem_hp.png')}" alt=""><span></span></div></div>
+        <div class="goldbox recruit-only"><img src="${ui('coin.png')}" alt=""><span class="v"></span><span class="m"></span><small>GOLD</small></div>
+        <div class="hexport hero" data-act="heroinfo" style="left:${HERO[0] - 60.5}px;top:${HERO[1] - 70}px"><div class="hp-art"></div><img class="hp-frame" src="${ui('hero_frame.png')}" alt=""><div class="hp-gem"><img src="${ui('gem_hp.png')}" alt=""><span></span></div></div>
         <div class="hexbtn power recruit-only" data-act="power" style="left:${POWER[0] - 49.5}px;top:${POWER[1] - 49.5}px"><img src="${ui('btn_hex.png')}" alt=""><div class="pw-art"></div><div class="cost"></div><div class="lbl"></div></div>
-        <div class="fightbtn recruit-only" data-act="fight">KAMPF<span class="timer"></span></div>
-        <div class="iconbtn skipbtn" data-act="skip" title="Überspringen">${svg('windfury')}</div>
-        <div class="iconbtn speedbtn" data-act="speed"><span style="font-family:var(--num);font-size:30px;color:#e8c58a">1×</span></div>
-        <div class="dropzone sell"></div><div class="dropzone buy"></div>
+        <div class="fightbtn recruit-only" data-act="fight" style="left:${FIGHT[0] - 150}px;top:${FIGHT[1] - 55}px">KAMPF<small>Zug beenden</small><span class="timer"></span></div>
+        <div class="iconbtn skipbtn" data-act="skip">${svg('windfury')}<small>Weiter</small></div>
+        <div class="iconbtn speedbtn" data-act="speed"><span></span><small>Tempo</small></div>
+        <div class="dropzone sell"><span>Hier ablegen: verkaufen +1 Gold</span></div>
+        <div class="dropzone buy"><span>In die Hand nehmen</span></div>
+        <div class="dropzone place"><span>Hier aufstellen</span></div>
       </div>
       <div class="g-units"></div>
-      <canvas class="g-fx" width="1600" height="1000" style="position:absolute;left:0;top:0;width:1600px;height:1000px;pointer-events:none;z-index:52"></canvas>
+      <canvas class="g-fx" width="1600" height="1000"></canvas>
       <div class="g-float"></div>
-      <div class="hint"><span></span> <button class="ghostbtn" data-act="cancel">Abbrechen</button></div>
       <div class="g-over"></div>`;
-    this.$ = (s) => r.querySelector(s);
     this.units = this.$('.g-units');
     this.float = this.$('.g-float');
     this.overlayRoot = this.$('.g-over');
@@ -113,7 +169,7 @@ export class GameView {
   enterRecruit(first = false) {
     this.mode = 'recruit';
     this.root.classList.remove('combat');
-    this.$('.g-neon').style.setProperty('--rowa', '#3fd6ff');
+    this.board.setMood(false);
     this.fx.ambientColor = [255, 140, 60];
     this.setKeeper(null);
     playMusic('shop');
@@ -127,6 +183,8 @@ export class GameView {
     this.say(KEEPER_LINES[(this.G.turn * 3) % KEEPER_LINES.length]);
     this.startTimer();
     if (this.me.pending) this.showDiscover();
+    const t = this.me.tier;
+    preload(Object.keys(UNIT_BY_ID).filter((id) => UNIT_BY_ID[id].tier <= Math.min(6, t + 1)));
   }
 
   setKeeper(foe) {
@@ -134,82 +192,104 @@ export class GameView {
     const gem = port.querySelector('.hp-gem');
     if (!foe) {
       port.querySelector('.hp-art').style.backgroundImage = `url(${art('keeper')})`;
+      port.querySelector('.hp-name').textContent = 'Quartiermeister';
       gem.classList.add('hidden');
-      port.style.setProperty('--gc', '#3fd6ff');
       return;
     }
     port.querySelector('.hp-art').style.backgroundImage = `url(${art(foe.heroId || 'keeper')})`;
+    port.querySelector('.hp-name').textContent = foe.name;
     gem.classList.remove('hidden');
     gem.querySelector('span').textContent = foe.hp ?? '–';
   }
 
-  render() {
+  wants() {
     const me = this.me;
-    const want = [];
+    const out = [];
     const sx = rowXs(me.shop.length);
-    me.shop.forEach((u, i) => want.push({ u, zone: 'shop', form: 'token', x: sx[i], y: ROW_A }));
+    me.shop.forEach((u, i) => out.push({ u, zone: 'shop', kind: 'fig', x: sx[i], y: ROW_A }));
     const bx = rowXs(me.board.length);
-    me.board.forEach((u, i) => want.push({ u, zone: 'board', form: 'token', x: bx[i], y: ROW_B }));
+    me.board.forEach((u, i) => out.push({ u, zone: 'board', kind: 'fig', x: bx[i], y: ROW_B }));
     const hx = handXs(me.hand.length);
-    me.hand.forEach((u, i) => want.push({ u, zone: 'hand', form: 'card', x: hx[i], y: HAND_Y }));
-    this.reconcile(want);
+    me.hand.forEach((u, i) => out.push({ u, zone: 'hand', kind: 'card', x: hx[i], y: HAND_Y }));
+    return out;
+  }
+
+  render() {
+    this.reconcile(this.wants());
     this.renderHud();
     this.processFlashes();
   }
 
-  reconcile(want, opts = {}) {
+  reconcile(list) {
     const seen = new Set();
-    let spawnI = 0;
-    for (const w of want) {
+    for (const w of list) {
       const uid = w.u.uid;
-      let rec = this.els.get(uid);
-      if (rec && rec.form !== w.form) {
-        const old = rec;
-        this.els.delete(uid);
-        old.el.style.opacity = '0';
-        setTimeout(() => old.el.remove(), 300);
-        rec = this.create(w);
-        this.els.set(uid, rec);
-        this.place(rec, old.x, old.y, true);
-        void rec.el.offsetWidth;
+      let rec = this.recs.get(uid);
+      if (rec && rec.kind !== w.kind) {
+        // Karte -> Figur (aufstellen) oder Figur -> Karte (kaufen)
+        const from = rec.kind === 'fig' ? this.board.screen(uid) : { x: rec.x, y: rec.y };
+        this.dropRec(rec, rec.kind === 'fig' ? 'up' : 'none');
+        rec = null;
+        if (w.kind === 'card') {
+          rec = this.createCard(w);
+          this.placeCard(rec, from?.x ?? w.x, from?.y ?? w.y, true);
+        } else {
+          rec = this.createFig(w, { drop: true });
+        }
+        this.recs.set(uid, rec);
       }
       if (!rec) {
-        rec = this.create(w);
-        this.els.set(uid, rec);
-        this.place(rec, w.x, w.y, true);
-        rec.el.classList.add('spawn');
-        rec.el.style.animationDelay = `${(spawnI++) * 0.07}s`;
-        setTimeout(() => rec.el.classList.remove('spawn'), 900);
+        rec = w.kind === 'card' ? this.createCard(w) : this.createFig(w, { drop: w.zone === 'board', holo: w.zone === 'shop', rise: w.zone === 'shop' });
+        if (w.kind === 'card') this.placeCard(rec, w.x, w.y + 60, true);
+        this.recs.set(uid, rec);
       }
-      if (rec.form === 'token') updateToken(rec.el, w.u, { showTier: w.zone === 'shop', combat: opts.combat, maxHp: w.maxHp });
-      else updateCard(rec.el, w.u);
-      if (rec.x !== w.x || rec.y !== w.y) this.place(rec, w.x, w.y);
-      rec.zone = w.zone;
       rec.u = w.u;
-      rec.el.classList.remove('zone-shop', 'zone-board', 'zone-hand', 'zone-foe');
-      rec.el.classList.add(`zone-${w.zone}`);
-      rec.el.classList.toggle('cant', w.zone === 'shop' && this.me.gold < 3);
-      rec.el.classList.toggle('frozen', w.zone === 'shop' && this.me.frozen);
+      rec.zone = w.zone;
+      if (rec.kind === 'card') {
+        updateCard(rec.el, w.u);
+        this.placeCard(rec, w.x, w.y);
+        rec.el.classList.toggle('can-play', this.mode === 'recruit' && (w.u.kind === 'spell' || this.me.board.length < MAX_BOARD));
+      } else {
+        rec.x = w.x;
+        rec.y = w.y;
+        if (!rec.dragging) this.board.setTarget(uid, w.x, w.y, 0);
+        this.board.update(uid, w.u);
+        this.board.setHologram(uid, w.zone === 'shop');
+        updateFigEl(rec.el, w.u, { maxHp: w.maxHp });
+        rec.el.classList.toggle('shop', w.zone === 'shop');
+        rec.el.classList.toggle('foe', w.zone === 'foe');
+        const can = w.zone === 'shop' && this.me.gold >= BUY_COST && this.me.hand.length < MAX_HAND;
+        rec.el.classList.toggle('can-buy', this.mode === 'recruit' && can);
+        rec.el.classList.toggle('cant', w.zone === 'shop' && !can);
+        rec.el.classList.toggle('frozen', w.zone === 'shop' && this.me.frozen);
+      }
       seen.add(uid);
     }
-    for (const [uid, rec] of [...this.els]) {
+    for (const [uid, rec] of [...this.recs]) {
       if (seen.has(uid)) continue;
-      this.els.delete(uid);
-      this.removeEl(rec, this.hints.get(uid));
+      this.recs.delete(uid);
+      this.dropRec(rec, this.hints.get(uid));
       this.hints.delete(uid);
     }
   }
 
-  create(w) {
-    const el = w.form === 'card' ? makeCard(w.u) : makeToken(w.u);
+  createFig(w, opts = {}) {
+    const el = makeFigEl(w.u);
     this.units.appendChild(el);
-    return { el, form: w.form, x: null, y: null, zone: w.zone, u: w.u };
+    this.board.add(w.u.uid, w.u, w.x, w.y, { drop: opts.drop, holo: opts.holo });
+    if (opts.rise) this.board.pop(w.u.uid);
+    return { kind: 'fig', el, u: w.u, zone: w.zone, x: w.x, y: w.y };
   }
 
-  place(rec, x, y, instant = false) {
-    const [w, h] = rec.form === 'card' ? [CARD_W, CARD_H] : [TOKEN_W, TOKEN_H];
+  createCard(w) {
+    const el = makeCard(w.u);
+    this.units.appendChild(el);
+    return { kind: 'card', el, u: w.u, zone: w.zone, x: null, y: null };
+  }
+
+  placeCard(rec, x, y, instant = false, extra = '') {
     if (instant) rec.el.style.transition = 'none';
-    rec.el.style.transform = `translate(${x - w / 2}px, ${y - h / 2}px)`;
+    rec.el.style.transform = `translate(${x - CARD_W / 2}px, ${y - CARD_H / 2}px)${extra}`;
     if (instant) {
       void rec.el.offsetWidth;
       rec.el.style.transition = '';
@@ -218,48 +298,94 @@ export class GameView {
     rec.y = y;
   }
 
-  removeEl(rec, hint) {
-    const el = rec.el;
-    el.style.pointerEvents = 'none';
-    if (hint === 'sell') {
-      this.fx.coins(rec.x, rec.y, GOLD[0], GOLD[1], 5);
-      el.style.transform = `translate(${KEEPER[0] - 75}px, ${KEEPER[1] - 86}px) scale(.3)`;
-      el.style.opacity = '0';
-    } else if (hint === 'roll') {
-      el.style.transform += ' translateY(-40px) scale(.85)';
-      el.style.opacity = '0';
-    } else if (hint === 'merge' || hint === 'eaten') {
-      el.style.transform += ' scale(.2)';
-      el.style.opacity = '0';
-      this.fx.burst(rec.x, rec.y, [120, 230, 255], 18, 200);
-    } else {
-      el.style.opacity = '0';
-      el.style.transform += ' scale(.8)';
+  dropRec(rec, hint) {
+    if (rec.kind === 'card') {
+      rec.el.style.opacity = '0';
+      setTimeout(() => rec.el.remove(), 300);
+      return;
     }
-    setTimeout(() => el.remove(), 480);
+    const s = this.board.screen(rec.u.uid);
+    rec.el.remove();
+    if (hint === 'sell') {
+      if (s) this.fx.coins(s.x, s.y - 30, GOLD[0], GOLD[1], 6);
+      this.board.remove(rec.u.uid, 'sink');
+    } else if (hint === 'roll') {
+      this.board.remove(rec.u.uid, 'up');
+    } else if (hint === 'merge' || hint === 'eaten') {
+      if (s) this.fx.burst(s.x, s.y - 40, [120, 230, 255], 22, 220);
+      this.board.remove(rec.u.uid, 'fade');
+    } else if (hint === 'none') {
+      this.board.remove(rec.u.uid, 'fade');
+    } else {
+      this.board.remove(rec.u.uid, hint === 'up' ? 'up' : 'fade');
+    }
+  }
+
+  // Overlays der Figuren dem 3D-Bild nachführen (jeden Frame)
+  sync() {
+    const map = this.mode === 'combat' && this.cRecs ? this.cRecs : this.recs;
+    for (const rec of map.values()) {
+      if (rec.kind !== 'fig') continue;
+      const s = this.board.screen(rec.u.uid);
+      if (!s) continue;
+      const h = Math.max(60, s.y - s.top);
+      const sc = Math.max(0.86, Math.min(1.04, 0.86 + ((s.y - 340) / 200) * 0.16));
+      const key = `${s.x | 0},${s.y | 0},${h | 0}`;
+      if (rec.key === key) continue;
+      rec.key = key;
+      rec.el.style.transform = `translate(${s.x}px, ${s.y}px) scale(${sc})`;
+      rec.el.style.setProperty('--h', `${h / sc}px`);
+    }
   }
 
   renderHud() {
     const me = this.me;
-    const $ = this.$;
+    const $ = (s) => this.$(s);
     $('.goldbox .v').textContent = me.gold;
     $('.goldbox .m').textContent = `/${me.maxGold}`;
     $('.medal .num').textContent = ROMAN[me.tier];
-    $('.medal .up span').textContent = me.upCost;
+    $('.medal .mlabel i').textContent = me.upCost;
     $('.medal').classList.toggle('max', me.tier >= 6);
     $('.medal').classList.toggle('can', me.tier < 6 && me.gold >= me.upCost);
     $('[data-act=reroll]').classList.toggle('off', me.gold < 1);
+    $('[data-act=reroll]').classList.toggle('can', me.gold >= 1);
     $('[data-act=freeze]').classList.toggle('on', me.frozen);
+    $('[data-act=freeze] .lbl').textContent = me.frozen ? 'EINGEFROREN' : 'EINFRIEREN';
     $('.hero .hp-gem span').textContent = me.hp;
     $('.turnlabel').textContent = `RUNDE ${this.G.turn}`;
     const pw = E.powerInfo(me);
     const pbtn = $('.power');
     pbtn.querySelector('.cost').textContent = pw.passive ? '' : pw.cost;
     pbtn.querySelector('.cost').classList.toggle('hidden', !!pw.passive);
-    pbtn.querySelector('.lbl').textContent = pw.name;
+    pbtn.querySelector('.lbl').textContent = pw.passive ? `${pw.name} · PASSIV` : pw.name.toUpperCase();
     pbtn.classList.toggle('passive', !!pw.passive);
     pbtn.classList.toggle('ready', !pw.passive && E.canUsePower(this.G, me));
     pbtn.classList.toggle('off', !pw.passive && !E.canUsePower(this.G, me));
+    this.updateCoach();
+  }
+
+  updateCoach() {
+    const c = this.$('.coach');
+    const t = c.querySelector('.ct');
+    const me = this.me;
+    let text = '';
+    let cls = '';
+    if (this.mode === 'combat') {
+      text = 'Der Kampf läuft automatisch.';
+    } else if (this.targeting) {
+      text = this.targeting.text;
+      cls = 'target';
+    } else if (settings.tips !== false) {
+      const playable = me.hand.some((c2) => c2.kind === 'spell' || me.board.length < MAX_BOARD);
+      if (me.pending) text = 'Wähle einen Diener aus der Auswahl.';
+      else if (playable && me.hand.length) text = 'Ziehe eine Karte aus deiner Hand nach oben auf deine Reihe: dort wird die Figur aufgestellt.';
+      else if (me.gold >= BUY_COST && me.shop.length && me.hand.length < MAX_HAND && me.board.length + me.hand.length < MAX_BOARD + 2) text = 'Ziehe eine Figur aus der Taverne nach unten, um sie für 3 Gold zu kaufen. Antippen zeigt Details.';
+      else if (me.tier < 6 && me.gold >= me.upCost) text = `Du kannst die Taverne für ${me.upCost} Gold aufwerten: stärkere Figuren, mehr Auswahl.`;
+      else if (me.gold >= 1) text = 'Für 1 Gold holt „Neu“ ein frisches Angebot. Oder drücke KAMPF.';
+      else text = 'Kein Gold mehr. Stelle deine Figuren um oder drücke KAMPF.';
+    }
+    t.textContent = text;
+    c.className = `coach ${cls} ${text ? 'on' : ''}`;
   }
 
   renderLeaderboard() {
@@ -273,10 +399,9 @@ export class GameView {
       e.style.transform = `translateY(${rank * 120}px)`;
       e.classList.toggle('dead', !p.alive);
       e.querySelector('.hpv').textContent = p.alive ? p.hp : `${p.place}.`;
-      e.querySelector('.tierv').textContent = p.alive ? `Stufe ${ROMAN[p.tier]}` : '';
-      e.querySelector('.nm').textContent = `${p.name} · ${HERO_BY_ID[p.heroId].name.split(' ').slice(-1)[0]}`;
-      const res = e.querySelector('.res');
-      res.className = `res ${p.lastResult || ''}`;
+      e.querySelector('.tierv').textContent = p.alive ? `St. ${ROMAN[p.tier]}` : 'raus';
+      e.querySelector('.nm').textContent = p.human ? 'Du' : p.name;
+      e.querySelector('.res').className = `res ${p.lastResult || ''}`;
     });
   }
 
@@ -285,29 +410,30 @@ export class GameView {
     this.G.flashes = [];
     for (const f of list) {
       if (f.uid === 'hero') {
-        this.$('.hero').classList.remove('hit');
-        void this.$('.hero').offsetWidth;
-        this.$('.hero').classList.add('hit');
+        this.flashEl(this.$('.hero'), 'hit');
         continue;
       }
       if (f.uid === 'gold') {
-        const g = this.$('.goldbox');
-        g.classList.remove('pop');
-        void g.offsetWidth;
-        g.classList.add('pop');
+        this.flashEl(this.$('.goldbox'), 'pop');
         continue;
       }
       if (f.uid === 'shop') continue;
-      const rec = this.els.get(f.uid);
+      const rec = this.recs.get(f.uid);
       if (!rec) continue;
       if (f.kind === 'golden') {
         sfx('triple');
-        this.fx.burst(rec.x, rec.y, [255, 210, 110], 60, 420, 4, 1.1);
-        this.fx.ring(rec.x, rec.y, [255, 210, 110], 30, 220, 0.8, 10);
-        this.toast('Dreier! Goldener Diener', true);
+        const p = rec.kind === 'card' ? { x: rec.x, y: rec.y } : this.board.screen(f.uid);
+        if (p) {
+          this.fx.burst(p.x, p.y - 40, [255, 210, 110], 60, 420, 4, 1.1);
+          this.fx.ring(p.x, p.y - 40, [255, 210, 110], 30, 220, 0.8, 10);
+        }
+        this.toast('Dreier! Goldene Figur', true);
+      } else if (rec.kind === 'fig') {
+        this.board.pulse(f.uid, f.kind === 'buff' ? 0xffd27a : 0x7fe0ff);
+        const p = this.board.screen(f.uid);
+        if (p && f.kind === 'buff') this.fx.burst(p.x, p.y - 50, [255, 220, 120], 12, 160, 2.5, 0.6);
       } else {
         this.flashEl(rec.el, 'flash');
-        if (f.kind === 'buff') this.fx.burst(rec.x, rec.y, [255, 220, 120], 10, 140, 2, 0.5);
       }
     }
   }
@@ -316,7 +442,7 @@ export class GameView {
     el.classList.remove(cls);
     void el.offsetWidth;
     el.classList.add(cls);
-    setTimeout(() => el.classList.remove(cls), 600);
+    setTimeout(() => el.classList.remove(cls), 650);
   }
 
   after(res, good) {
@@ -339,27 +465,31 @@ export class GameView {
     const me = this.me;
     if (name === 'menu') return this.app.openSettings(true);
     if (name === 'peek') return this.peek(Number(el.dataset.p));
-    if (name === 'skip') { this.skip = true; return; }
+    if (name === 'skip') {
+      this.skip = true;
+      return;
+    }
     if (name === 'speed') {
       settings.speed = settings.speed >= 3 ? 1 : settings.speed + 1;
       el.querySelector('span').textContent = `${settings.speed}×`;
       return;
     }
     if (name === 'cancel') return this.cancelTargeting();
+    if (name === 'heroinfo') return this.heroInfo();
     if (this.mode !== 'recruit' || this.busy) return;
     sfx('tap');
     if (name === 'upgrade') {
       const r = E.upgrade(G, me);
       if (this.after(r, 'upgrade')) {
-        this.fx.ring(MEDAL[0], MEDAL[1], [80, 220, 255], 20, 160, 0.7, 8);
-        this.fx.burst(MEDAL[0], MEDAL[1], [120, 230, 255], 30, 300);
-        this.say(['Mehr Auswahl, mehr Ärger.', 'Willkommen in der nächsten Stufe.'][r.tier % 2]);
+        this.fx.ring(MEDAL[0], MEDAL[1] - 8, [80, 220, 255], 20, 160, 0.7, 8);
+        this.fx.burst(MEDAL[0], MEDAL[1] - 8, [120, 230, 255], 30, 300);
+        this.toast(`Taverne auf Stufe ${ROMAN[r.tier]}`, true);
       }
     } else if (name === 'reroll') {
       for (const u of me.shop) this.hints.set(u.uid, 'roll');
-      if (this.after(E.reroll(G, me), 'reroll') && Math.random() < 0.3) this.say(KEEPER_LINES[Math.floor(Math.random() * KEEPER_LINES.length)]);
+      this.after(E.reroll(G, me), 'reroll');
     } else if (name === 'freeze') {
-      this.after(E.toggleFreeze(G, me), 'freeze');
+      if (this.after(E.toggleFreeze(G, me), 'freeze')) this.toast(me.frozen ? 'Angebot bleibt bis zur nächsten Runde' : 'Angebot wird wieder erneuert', true);
     } else if (name === 'power') {
       this.usePower();
     } else if (name === 'fight') {
@@ -371,19 +501,15 @@ export class GameView {
     const G = this.G;
     const me = this.me;
     const pw = E.powerInfo(me);
-    if (pw.passive) {
-      this.toast(`${pw.name}: ${pw.text.replace('Passiv. ', '')}`, true);
-      return;
-    }
+    if (pw.passive) return this.heroInfo();
     if (!E.canUsePower(G, me)) {
       sfx('error');
-      this.toast(me.powerUsed ? 'Schon in diesem Zug benutzt.' : `${pw.name}: ${pw.text}`);
+      this.toast(me.powerUsed ? 'Heldenfähigkeit schon in diesem Zug benutzt.' : `Zu wenig Gold: ${pw.name} kostet ${pw.cost}.`);
       return;
     }
     if (pw.target) {
-      this.startTargeting(me.board.map((u) => u.uid), `${pw.name}: Ziel wählen`, (uid) => {
+      this.startTargeting(me.board.map((u) => u.uid), `${pw.name}: tippe auf eine deiner Figuren.`, (uid) => {
         this.after(E.usePower(G, me, uid), 'buff');
-        this.flashEl(this.$('.power'), 'flash');
       });
       return;
     }
@@ -391,15 +517,21 @@ export class GameView {
     this.after(E.usePower(G, me), me.heroId === 'rusk' ? 'reroll' : 'summon');
   }
 
-  buyIdx(idx, thenPlayAt = null) {
+  buyAndPlace(idx, pos) {
     const me = this.me;
     const u = me.shop[idx];
     const r = E.buy(this.G, me, idx);
-    if (!this.after(r, 'buy')) return;
-    if (thenPlayAt != null) {
-      const hi = me.hand.findIndex((c) => c.uid === u.uid);
-      if (hi >= 0 && me.board.length < MAX_BOARD) this.playCard(hi, thenPlayAt);
+    if (!r.ok) return this.after(r);
+    const hi = me.hand.findIndex((c) => c.uid === u.uid);
+    const d = UNIT_BY_ID[u.id];
+    if (pos == null || hi < 0 || me.board.length >= MAX_BOARD || (d.target && E.validTargets(me, u).length)) {
+      this.after(r, 'buy');
+      if (pos != null && hi >= 0) this.playCard(hi, pos);
+      return;
     }
+    sfx('buy');
+    this.board.setHologram(u.uid, false);
+    if (this.after(E.play(this.G, me, hi, pos), 'play')) this.landFx(u.uid);
   }
 
   sellUid(uid) {
@@ -424,17 +556,16 @@ export class GameView {
     }
     if (me.board.length >= MAX_BOARD) {
       sfx('error');
-      this.toast('Dein Brett ist voll.');
+      this.toast('Deine Reihe ist voll (8 Figuren). Verkaufe erst eine.');
       return;
     }
     const valid = E.validTargets(me, card);
     const d = UNIT_BY_ID[card.id];
     if (d.target && valid.length) {
-      this.startTargeting(valid.map((u) => u.uid), `${d.name}: Ziel für den Kampfruf wählen`, (uid) => {
+      this.startTargeting(valid.map((u) => u.uid), `${d.name}: tippe auf die Figur, die den Kampfruf bekommt.`, (uid) => {
         const hi = me.hand.findIndex((c) => c.uid === card.uid);
         if (d.id === 'seelenernter') this.hints.set(uid, 'eaten');
-        this.after(E.play(this.G, me, hi, pos, uid), 'play');
-        this.landFx(card.uid);
+        if (this.after(E.play(this.G, me, hi, pos, uid), 'play')) this.landFx(card.uid);
       });
       return;
     }
@@ -443,33 +574,29 @@ export class GameView {
 
   landFx(uid) {
     setTimeout(() => {
-      const rec = this.els.get(uid);
-      if (!rec) return;
-      this.fx.ring(rec.x, rec.y, [255, 150, 60], 40, 130, 0.5, 6);
-      this.fx.burst(rec.x, rec.y + 60, [255, 160, 70], 16, 220, 2.5, 0.6);
-    }, 380);
+      const p = this.board.screen(uid);
+      if (!p) return;
+      this.fx.ring(p.x, p.y, [255, 150, 60], 40, 150, 0.5, 7);
+      this.fx.burst(p.x, p.y, [255, 170, 80], 22, 240, 2.5, 0.6);
+      this.fx.shake(4, 0.15);
+    }, 430);
   }
 
   startTargeting(uids, text, onPick) {
-    this.targeting = { valid: new Set(uids), onPick };
-    for (const uid of uids) this.els.get(uid)?.el.classList.add('targetable');
-    const h = this.$('.hint');
-    h.querySelector('span').textContent = text;
-    h.classList.add('on');
+    this.targeting = { valid: new Set(uids), onPick, text };
+    for (const uid of uids) this.recs.get(uid)?.el.classList.add('targetable');
+    for (const uid of uids) this.board.pulse(uid, 0x7dff7a, 0.8, 600);
+    this.updateCoach();
   }
 
   cancelTargeting() {
     if (!this.targeting) return;
-    for (const uid of this.targeting.valid) this.els.get(uid)?.el.classList.remove('targetable');
+    for (const uid of this.targeting.valid) this.recs.get(uid)?.el.classList.remove('targetable');
     this.targeting = null;
-    this.$('.hint').classList.remove('on');
+    this.updateCoach();
   }
 
-  // ---------- Zeiger ----------
-  pt(e) {
-    return this.app.toStage(e);
-  }
-
+  // ---------- Zeiger: Ziehen, Ablegen, Antippen ----------
   onDown(e) {
     if (this.overlay || this.app.overlayOpen) return;
     const actEl = e.target.closest('[data-act]');
@@ -491,39 +618,82 @@ export class GameView {
     }
     if (!uel) return;
     const uid = Number(uel.dataset.uid);
-    const rec = this.mode === 'combat' ? this.cEls?.get(uid) : this.els.get(uid);
+    const rec = this.mode === 'combat' ? this.cRecs?.get(uid) : this.recs.get(uid);
     if (!rec) return;
-    const p = this.pt(e);
+    const p = this.app.toStage(e);
     this.press = { uid, rec, x0: p.x, y0: p.y, dragging: false };
-    try { this.root.setPointerCapture(e.pointerId); } catch { /* egal */ }
+    try {
+      this.root.setPointerCapture(e.pointerId);
+    } catch {
+      /* egal */
+    }
   }
 
   onMove(e) {
     const pr = this.press;
     if (!pr) return;
-    const p = this.pt(e);
+    const p = this.app.toStage(e);
     if (!pr.dragging) {
       if (this.mode !== 'recruit' || this.busy) return;
-      if (Math.hypot(p.x - pr.x0, p.y - pr.y0) < 14) return;
+      if (Math.hypot(p.x - pr.x0, p.y - pr.y0) < 12) return;
       pr.dragging = true;
+      pr.rec.dragging = true;
       pr.rec.el.classList.add('dragging');
       sfx('tap');
       if (pr.rec.zone === 'board') this.$('.dropzone.sell').classList.add('on');
       if (pr.rec.zone === 'shop') this.$('.dropzone.buy').classList.add('on');
     }
-    const [w, h] = pr.rec.form === 'card' ? [CARD_W, CARD_H] : [TOKEN_W, TOKEN_H];
-    pr.rec.el.style.transform = `translate(${p.x - w / 2}px, ${p.y - h / 2}px) scale(1.06)`;
-    this.highlightDrop(p, pr.rec);
+    const tp = this.board.pick(p.x, p.y) || { x: 888, y: 400 };
+    pr.tp = tp;
+    if (pr.rec.kind === 'fig') {
+      this.board.setTarget(pr.uid, tp.x, tp.y, 0.8);
+    } else {
+      pr.rec.el.style.transition = 'none';
+      pr.rec.el.style.transform = `translate(${p.x - CARD_W / 2}px, ${p.y - CARD_H / 2}px) scale(1.05) rotate(-3deg)`;
+    }
+    this.preview(tp, pr);
   }
 
-  highlightDrop(p, rec) {
-    for (const s of this.root.querySelectorAll('.sock.hot')) s.classList.remove('hot');
-    const n = this.me.board.length - (rec.zone === 'board' ? 1 : 0);
-    if (p.y > 430 && p.y < 690 && (rec.zone !== 'board' || true) && n < MAX_BOARD + (rec.zone === 'board' ? 1 : 0)) {
-      const idx = insertIndex(p.x, n);
-      const xs = rowXs(n + 1);
-      const slot = Math.round((xs[idx] - slotX(0)) / 170);
-      this.root.querySelector(`.sock[data-row=b][data-i="${slot}"]`)?.classList.add('hot');
+  // Vorschau beim Ziehen: Reihe macht Platz, Geisterfigur zeigt den Platz
+  preview(tp, pr) {
+    const me = this.me;
+    const rec = pr.rec;
+    const inBand = tp.y > BOARD_Y0 && tp.y < BOARD_Y1;
+    const adding = rec.zone !== 'board';
+    const others = me.board.filter((u) => u.uid !== rec.u.uid);
+    const canAdd = rec.zone === 'board' || (others.length < MAX_BOARD && (rec.zone === 'hand' ? rec.u.kind !== 'spell' : me.gold >= BUY_COST));
+    let idx = null;
+    if (inBand && canAdd) {
+      idx = insertIndex(tp.x, others.length);
+      const xs = rowXs(others.length + 1);
+      others.forEach((u, i) => this.board.setTarget(u.uid, xs[i < idx ? i : i + 1], ROW_B));
+      if (rec.kind === 'card') {
+        if (!this.ghost || this.ghost.id !== rec.u.id) {
+          if (this.ghost) this.board.remove(this.ghost.uid, 'fade');
+          this.ghost = { uid: -999 - rec.u.uid, id: rec.u.id };
+          this.board.add(this.ghost.uid, rec.u, xs[idx], ROW_B, { holo: true });
+        } else this.board.setTarget(this.ghost.uid, xs[idx], ROW_B);
+        rec.el.classList.add('ghosted');
+      }
+    } else {
+      const xs = rowXs(others.length);
+      others.forEach((u, i) => this.board.setTarget(u.uid, xs[i], ROW_B));
+      this.clearGhost();
+      rec.el.classList.remove('ghosted');
+    }
+    pr.idx = idx;
+    if (idx != null) {
+      const xs = rowXs(others.length + 1);
+      this.board.hotSlot('b', Math.round((xs[idx] - 293) / 170));
+    } else this.board.hotSlot(null);
+    this.$('.dropzone.place').classList.toggle('on', idx != null && adding);
+    this.$('.dropzone.sell').classList.toggle('hot', rec.zone === 'board' && tp.y < SELL_Y);
+  }
+
+  clearGhost() {
+    if (this.ghost) {
+      this.board.remove(this.ghost.uid, 'fade');
+      this.ghost = null;
     }
   }
 
@@ -531,47 +701,54 @@ export class GameView {
     const pr = this.press;
     this.press = null;
     if (!pr) return;
-    for (const s of this.root.querySelectorAll('.sock.hot')) s.classList.remove('hot');
-    this.$('.dropzone.sell').classList.remove('on');
-    this.$('.dropzone.buy').classList.remove('on');
+    for (const z of this.root.querySelectorAll('.dropzone')) z.classList.remove('on', 'hot');
+    this.board.hotSlot(null);
+    this.clearGhost();
+    pr.rec.el.classList.remove('ghosted');
     if (!pr.dragging) {
       if (!cancelled) this.openDetail(pr.rec);
       return;
     }
+    pr.rec.dragging = false;
     pr.rec.el.classList.remove('dragging');
-    const p = this.pt(e);
     const me = this.me;
     const rec = pr.rec;
-    const snap = () => this.place(rec, rec.x, rec.y);
-    if (cancelled) return snap();
+    const tp = pr.tp || { x: 0, y: 0 };
+    const p = this.app.toStage(e);
+    if (cancelled) return this.render();
     if (rec.zone === 'shop') {
       const idx = me.shop.findIndex((u) => u.uid === pr.uid);
-      if (p.y > 430) {
-        const onBoard = p.y < 690 && me.board.length < MAX_BOARD;
-        this.buyIdx(idx, onBoard ? insertIndex(p.x, me.board.length) : null);
-      } else snap();
+      if (p.y > 790) this.buyAndPlace(idx, null);
+      else if (pr.idx != null) this.buyAndPlace(idx, pr.idx);
+      else this.render();
     } else if (rec.zone === 'board') {
       const from = me.board.findIndex((u) => u.uid === pr.uid);
-      if (p.y < 395) this.sellUid(pr.uid);
-      else if (p.y < 700) {
-        this.after(E.move(this.G, me, from, insertIndex(p.x, me.board.length - 1)), 'play');
-      } else snap();
+      if (tp.y < SELL_Y) this.sellUid(pr.uid);
+      else if (pr.idx != null) this.after(E.move(this.G, me, from, pr.idx), 'play');
+      else this.render();
     } else if (rec.zone === 'hand') {
       const hi = me.hand.findIndex((u) => u.uid === pr.uid);
-      if (p.y < 700 && p.y > 140) {
-        const card = me.hand[hi];
-        const hosts = card.kind !== 'spell' ? E.magnetTargets(me, card) : [];
-        const host = hosts.find((h) => {
-          const hr = this.els.get(h.uid);
-          return hr && Math.hypot(hr.x - p.x, hr.y - p.y) < 70;
-        });
-        snap();
-        this.playCard(hi, insertIndex(p.x, me.board.length), host ? host.uid : null);
-      } else snap();
+      const card = me.hand[hi];
+      if (card?.kind === 'spell' && p.y < 760) return this.playCard(hi, 0);
+      const hosts = card && card.kind !== 'spell' ? E.magnetTargets(me, card) : [];
+      const host = hosts.find((h) => {
+        const s = this.board.screen(h.uid);
+        return s && Math.abs(s.x - p.x) < 70 && p.y > s.top - 20 && p.y < s.y + 30;
+      });
+      if (host) return this.playCard(hi, 0, host.uid);
+      if (pr.idx != null) {
+        // Karte verschwindet am Ablageort, die Figur fällt dort auf den Sockel
+        rec.el.style.transition = 'opacity .2s, transform .2s';
+        rec.el.style.opacity = '0';
+        this.playCard(hi, pr.idx);
+        if (!me.hand.some((c) => c.uid === pr.uid)) return;
+        rec.el.style.opacity = '';
+      }
+      this.render();
     }
   }
 
-  // ---------- Detailansicht ----------
+  // ---------- Overlays ----------
   openOverlay(cls, html) {
     this.closeOverlay();
     const o = document.createElement('div');
@@ -584,9 +761,10 @@ export class GameView {
       const a = e.target.closest('[data-o]');
       if (a) {
         e.preventDefault();
+        if (a.disabled) return;
         sfx('tap');
         this.overlayAct(a.dataset.o, a);
-      } else if (e.target === o || e.target.classList.contains('bigcard')) {
+      } else if (e.target === o || e.target.classList.contains('d-bg')) {
         if (!o.classList.contains('discover')) this.closeOverlay();
       }
     });
@@ -594,6 +772,8 @@ export class GameView {
   }
 
   closeOverlay() {
+    this.viewer?.destroy();
+    this.viewer = null;
     this.overlay?.remove();
     this.overlay = null;
   }
@@ -602,37 +782,57 @@ export class GameView {
     const u = rec.u;
     if (!u) return;
     if (u.kind === 'spell') {
-      const o = this.openOverlay('detail', `<div class="bigcard"></div><div class="side"><h2>Kriegsbeute</h2><div class="txt">Ausspielen, um einen Diener der Stufe ${u.tier} zu entdecken.</div><div class="acts"><button class="plate small" data-o="play">Ausspielen</button></div></div><div class="iconbtn close" data-o="close">${svg('close')}</div>`);
-      o.querySelector('.bigcard').appendChild(makeCard(u));
+      const o = this.openOverlay('detail2', `<div class="d-bg"></div>
+        <div class="d-card"></div>
+        <div class="d-panel"><div class="d-chips"><span class="chip">Belohnung</span></div><h2>Kriegsbeute</h2>
+        <div class="d-text">Ausspielen: Du wählst eine von drei Figuren der Stufe ${ROMAN[u.tier]}.</div>
+        <div class="d-acts"><button class="dbtn play" data-o="play">${svg('hand')}Ausspielen</button></div></div>
+        <button class="iconbtn close" data-o="close">${svg('close')}</button>`);
+      o.querySelector('.d-card').appendChild(makeCard(u));
       this.detailRec = rec;
       return;
     }
     const d = UNIT_BY_ID[u.id];
-    const kws = keywordHelp(u).map((k) => `<div class="kw"><b>${k.name}</b> – ${k.text}</div>`).join('');
+    const tribe = TRIBES[d.tribe];
+    const kws = keywordHelp(u).map((k) => `<div class="kw"><b>${k.name}</b><span>${k.text}</span></div>`).join('');
+    const me = this.me;
     let acts = '';
+    let why = '';
     if (this.mode === 'recruit' && !this.busy) {
-      if (rec.zone === 'shop') acts = `<button class="plate small" data-o="buy" ${this.me.gold < 3 || this.me.hand.length >= MAX_HAND ? 'disabled' : ''}>Kaufen <small>3 Gold</small></button>`;
-      if (rec.zone === 'board') acts = `<button class="plate small" data-o="sell">Verkaufen <small>+1 Gold</small></button>`;
+      if (rec.zone === 'shop') {
+        const noGold = me.gold < BUY_COST;
+        const full = me.hand.length >= MAX_HAND;
+        acts = `<button class="dbtn buy" data-o="buy" ${noGold || full ? 'disabled' : ''}><img src="${ui('coin.png')}" alt="">Kaufen · 3 Gold</button>`;
+        if (!noGold && !full && me.board.length < MAX_BOARD) acts += `<button class="dbtn play" data-o="buyplace">${svg('hand')}Kaufen und aufstellen</button>`;
+        if (noGold) why = `Zu wenig Gold: du hast ${me.gold}, eine Figur kostet 3.`;
+        else if (full) why = 'Deine Hand ist voll (10 Karten).';
+      }
+      if (rec.zone === 'board') acts = `<button class="dbtn sell" data-o="sell"><img src="${ui('coin.png')}" alt="">Verkaufen · +1 Gold</button>`;
       if (rec.zone === 'hand') {
-        acts = `<button class="plate small" data-o="play" ${this.me.board.length >= MAX_BOARD ? 'disabled' : ''}>Ausspielen</button>`;
-        if (E.magnetTargets(this.me, u).length) acts += `<button class="plate small" data-o="magnet">Einbauen</button>`;
+        const full = me.board.length >= MAX_BOARD;
+        acts = `<button class="dbtn play" data-o="play" ${full ? 'disabled' : ''}>${svg('hand')}Aufstellen</button>`;
+        if (E.magnetTargets(me, u).length) acts += `<button class="dbtn magnet" data-o="magnet">${svg('magnetic')}Einbauen</button>`;
+        if (full) why = 'Deine Reihe ist voll (8 Figuren). Verkaufe erst eine.';
       }
     }
-    const golden = u.golden ? ' · Golden' : '';
-    const o = this.openOverlay('detail', `
-      <div class="bigcard"></div>
-      <div class="side" style="--tribe:${TRIBES[d.tribe].color}">
+    const o = this.openOverlay('detail2', `
+      <div class="d-bg" style="--tc:${tribe.color}"></div>
+      <div class="d-stage" style="--tc:${tribe.color}"><div class="d-rays"></div><div class="d-plinth"></div><canvas class="d-fig"></canvas><div class="d-hint">Zum Drehen wischen</div></div>
+      <div class="d-panel" style="--tc:${tribe.color}">
+        <div class="d-chips"><span class="chip tribe">${tribe.name}</span><span class="chip">Stufe ${ROMAN[d.tier]}</span>${u.golden ? '<span class="chip gold">Golden</span>' : ''}${d.token ? '<span class="chip">Spielmarke</span>' : ''}</div>
         <h2>${d.name}</h2>
-        <div class="meta">${TRIBES[d.tribe].name} · Stufe ${ROMAN[d.tier]}${golden}</div>
-        <div class="stats"><span class="a">${u.atk} Angriff</span> · <span class="h">${u.hp} Leben</span></div>
-        <div class="txt">${richText(unitText(d, u.golden), u) || '<i>Keine Fähigkeit.</i>'}</div>
-        <div class="kws">${kws}</div>
-        <div class="acts">${acts}</div>
+        <div class="d-stats"><div class="st atk"><img src="${ui('gem_atk.png')}" alt=""><b>${u.atk}</b><small>Angriff</small></div><div class="st hp"><img src="${ui('gem_hp.png')}" alt=""><b>${u.hp}</b><small>Leben</small></div></div>
+        <div class="d-text">${richText(unitText(d, u.golden), u) || '<i>Keine besondere Fähigkeit.</i>'}</div>
+        <div class="d-kws">${kws}</div>
+        <div class="d-acts">${acts}</div>
+        <div class="d-why">${why}</div>
       </div>
-      <div class="iconbtn close" data-o="close">${svg('close')}</div>`);
-    const c = makeCard(u);
-    o.querySelector('.bigcard').appendChild(c);
+      <button class="iconbtn close" data-o="close">${svg('close')}</button>`);
     this.detailRec = rec;
+    const cv = o.querySelector('.d-fig');
+    requestAnimationFrame(() => {
+      if (this.overlay === o) this.viewer = new FigureViewer(cv, u, this.app.scale);
+    });
   }
 
   overlayAct(a, el) {
@@ -645,15 +845,20 @@ export class GameView {
       this.after(r, 'summon');
       return;
     }
+    if (a === 'usepower') {
+      this.closeOverlay();
+      return this.usePower();
+    }
     this.closeOverlay();
     if (!rec) return;
     const uid = rec.u.uid;
-    if (a === 'buy') this.buyIdx(me.shop.findIndex((u) => u.uid === uid));
+    if (a === 'buy') this.buyAndPlace(me.shop.findIndex((u) => u.uid === uid), null);
+    if (a === 'buyplace') this.buyAndPlace(me.shop.findIndex((u) => u.uid === uid), me.board.length);
     if (a === 'sell') this.sellUid(uid);
     if (a === 'play') this.playCard(me.hand.findIndex((u) => u.uid === uid), me.board.length);
     if (a === 'magnet') {
       const hosts = E.magnetTargets(me, rec.u).map((u) => u.uid);
-      this.startTargeting(hosts, 'Schmiede-Diener zum Einbauen wählen', (host) => {
+      this.startTargeting(hosts, 'Tippe auf die Schmiede-Figur, in die das Modul eingebaut wird.', (host) => {
         this.playCard(me.hand.findIndex((u) => u.uid === uid), 0, host);
       });
     }
@@ -662,34 +867,60 @@ export class GameView {
   showDiscover() {
     const p = this.me.pending;
     if (!p) return;
-    const o = this.openOverlay('discover', `<h1>${p.source}: Wähle einen Diener</h1><div class="opts"></div>`);
+    const o = this.openOverlay('discover', `<div class="d-bg"></div><h1>${p.source}</h1><div class="sub">Wähle eine Figur. Sie kommt auf deine Hand.</div><div class="opts"></div>`);
     const box = o.querySelector('.opts');
     p.options.forEach((id, i) => {
+      const d = UNIT_BY_ID[id];
+      const tribe = TRIBES[d.tribe];
       const wrap = document.createElement('div');
       wrap.className = 'opt';
       wrap.dataset.o = 'pick';
       wrap.dataset.i = i;
-      const d = UNIT_BY_ID[id];
-      wrap.appendChild(makeCard({ uid: -1 - i, id, atk: d.atk, hp: d.hp, golden: false, kw: Object.fromEntries((d.kw || []).map((k) => [k, true])) }));
+      wrap.style.setProperty('--tc', tribe.color);
+      wrap.style.animationDelay = `${i * 0.12}s`;
+      wrap.innerHTML = `<div class="o-art" style="background-image:url(${art(id)})"></div>
+        <div class="o-body"><div class="o-name">${d.name}</div><div class="o-meta">${tribe.name} · Stufe ${ROMAN[d.tier]}</div>
+        <div class="o-stats"><span class="a">${d.atk}</span><span class="h">${d.hp}</span></div>
+        <div class="o-text">${richText(unitText(d, false), { id, kw: {} }) || 'Keine besondere Fähigkeit.'}</div></div>`;
       box.appendChild(wrap);
     });
-    for (const c of o.querySelectorAll('.card .c-text')) c.style.visibility = 'visible';
+  }
+
+  heroInfo() {
+    const me = this.me;
+    const h = HERO_BY_ID[me.heroId];
+    const pw = h.power;
+    const can = !pw.passive && this.mode === 'recruit' && E.canUsePower(this.G, me);
+    this.openOverlay('detail2 heroinfo', `
+      <div class="d-bg"></div>
+      <div class="d-hero"><div class="hexport big"><div class="hp-art" style="background-image:url(${art(h.id)})"></div><img class="hp-frame" src="${ui('hero_frame.png')}" alt=""></div></div>
+      <div class="d-panel">
+        <div class="d-chips"><span class="chip">Dein Held</span><span class="chip">${me.hp} Leben</span></div>
+        <h2>${h.name}</h2>
+        <div class="d-text"><b>${pw.name}</b>${pw.passive ? ' (passiv)' : ` · ${pw.cost} Gold, einmal pro Zug`}<br>${pw.text.replace('Passiv. ', '')}</div>
+        <div class="d-acts">${pw.passive ? '' : `<button class="dbtn play" data-o="usepower" ${can ? '' : 'disabled'}>${svg('trigger')}Einsetzen</button>`}</div>
+        <div class="d-why">${!pw.passive && !can && this.mode === 'recruit' ? (me.powerUsed ? 'In diesem Zug schon benutzt.' : 'Gerade nicht möglich (Gold oder Platz fehlt).') : ''}</div>
+      </div>
+      <button class="iconbtn close" data-o="close">${svg('close')}</button>`);
   }
 
   peek(idx) {
     const p = this.G.players[idx];
     const h = HERO_BY_ID[p.heroId];
-    const o = this.openOverlay('peek', `<h2>${p.name} · ${h.name}</h2><div class="sub">${p.alive ? `${p.hp} Leben · Stufe ${ROMAN[p.tier]}` : `Ausgeschieden als ${p.place}.`} · ${h.power.name}: ${h.power.text}</div><div class="warband"></div><div class="iconbtn close" data-o="close" style="right:40px;top:36px">${svg('close')}</div>`);
-    const wb = o.querySelector('.warband');
     const board = p.human ? p.board : p.seenBoard || [];
-    if (!board.length) wb.innerHTML = '<div style="text-align:center;padding-top:80px;font-size:24px;color:#bba68a">Noch keine Kriegsbande gesehen.</div>';
-    const xs = rowXs(board.length);
-    board.forEach((u, i) => {
-      const el = makeToken(u);
-      el.style.transform = `translate(${xs[i] - 196 - 75}px, 20px)`;
-      el.style.pointerEvents = 'none';
-      wb.appendChild(el);
-    });
+    const o = this.openOverlay('detail2 peek', `<div class="d-bg"></div>
+      <div class="d-panel wide"><div class="d-chips"><span class="chip">${p.alive ? `${p.hp} Leben` : `Platz ${p.place}`}</span><span class="chip">Stufe ${ROMAN[p.tier]}</span></div>
+      <h2>${p.human ? 'Du' : p.name} · ${h.name}</h2>
+      <div class="d-text"><b>${h.power.name}:</b> ${h.power.text}</div>
+      <h3>${p.human ? 'Deine Reihe' : 'Zuletzt gesehene Kriegsbande'}</h3>
+      <div class="peekrow"></div></div>
+      <button class="iconbtn close" data-o="close">${svg('close')}</button>`);
+    const row = o.querySelector('.peekrow');
+    if (!board.length) row.innerHTML = '<div class="empty">Noch keine Figuren gesehen.</div>';
+    for (const u of board) {
+      const d = UNIT_BY_ID[u.id];
+      row.insertAdjacentHTML('beforeend', `<div class="pk" style="--tc:${TRIBES[d.tribe].color}"><div class="pa" style="background-image:url(${art(u.id)})"></div><div class="pn">${d.name}</div><div class="ps"><span class="a">${u.atk}</span><span class="h">${u.hp}</span></div></div>`);
+    }
   }
 
   // ---------- Hinweise ----------
@@ -698,15 +929,15 @@ export class GameView {
     t.className = `toast ${good ? 'good' : ''}`;
     t.textContent = text;
     this.root.appendChild(t);
-    setTimeout(() => t.remove(), 1700);
+    setTimeout(() => t.remove(), 2200);
   }
 
-  banner(text, cls = '', sub = '', port = null, stay = false) {
+  banner(text, cls = '', sub = '', port = null) {
     const b = document.createElement('div');
-    b.className = `banner ${cls} ${stay ? 'stay' : ''}`;
+    b.className = `banner ${cls}`;
     b.innerHTML = `${port ? `<div class="bport" style="background-image:url(${art(port)})"></div>` : ''}<div>${text}${sub ? `<br><small>${sub}</small>` : ''}</div>`;
     this.root.appendChild(b);
-    if (!stay) setTimeout(() => b.remove(), 1900);
+    setTimeout(() => b.remove(), 1900);
     return b;
   }
 
@@ -715,7 +946,7 @@ export class GameView {
     s.textContent = text;
     s.classList.add('on');
     clearTimeout(this.sayT);
-    this.sayT = setTimeout(() => s.classList.remove('on'), 3200);
+    this.sayT = setTimeout(() => s.classList.remove('on'), 3400);
   }
 
   startTimer() {
@@ -725,11 +956,11 @@ export class GameView {
     this.$('.fightbtn').classList.remove('urgent');
     if (!settings.timer) return;
     let left = Math.min(90, 45 + this.G.turn * 5);
-    t.textContent = left;
+    t.textContent = `${left} s`;
     this.timerId = setInterval(() => {
       if (this.overlay || this.app.overlayOpen || this.mode !== 'recruit') return;
       left--;
-      t.textContent = left;
+      t.textContent = `${left} s`;
       this.$('.fightbtn').classList.toggle('urgent', left <= 10);
       if (left <= 0) {
         clearInterval(this.timerId);
@@ -752,7 +983,7 @@ export class GameView {
     sfx('tap');
     E.endTurnEffects(G, me);
     this.render();
-    await sleep(450);
+    await sleep(500);
     for (const p of G.players) if (p.alive && !p.human) { aiTurn(G, p); E.endTurnEffects(G, p); }
     const before = Object.fromEntries(G.players.map((p) => [p.idx, p.hp]));
     const combat = E.runCombats(G);
@@ -782,31 +1013,31 @@ export class GameView {
     this.skip = false;
     this.closeOverlay();
     this.root.classList.add('combat');
-    this.$('.g-neon').style.setProperty('--rowa', '#ff3b2f');
+    this.board.setMood(true);
     this.fx.ambientColor = [255, 70, 40];
     this.$('.speedbtn span').textContent = `${settings.speed}×`;
+    this.updateCoach();
     playMusic('combat');
-    // Taverne ausblenden
-    for (const [uid, rec] of [...this.els]) {
+    for (const [uid, rec] of [...this.recs]) {
       if (rec.zone === 'shop') {
-        this.els.delete(uid);
-        this.removeEl(rec, 'roll');
+        this.recs.delete(uid);
+        this.dropRec(rec, 'roll');
       }
     }
     const foeIdx = c.players[1 - c.me];
     const foe = foeIdx === 'ghost' ? null : this.G.players[foeIdx];
     const foeName = foe ? foe.name : `${c.ghostName || 'Geist'} (Geist)`;
     const foeHero = foe ? foe.heroId : c.ghostHero;
-    this.setKeeper({ heroId: foeHero, hp: foe ? hpBefore[foe.idx] : '–' });
-    for (const e of this.root.querySelectorAll('.lbe')) e.classList.toggle('foe', foe && Number(e.dataset.p) === foe.idx);
+    this.setKeeper({ heroId: foeHero, hp: foe ? hpBefore[foe.idx] : '–', name: foeName });
+    for (const e of this.root.querySelectorAll('.lbe')) e.classList.toggle('foe', !!foe && Number(e.dataset.p) === foe.idx);
     this.banner(`gegen ${foeName}`, '', foeHero ? HERO_BY_ID[foeHero].name : '', foeHero);
-    // Elemente für den Kampf
-    this.cEls = new Map();
-    for (const [uid, rec] of this.els) if (rec.zone === 'board') this.cEls.set(uid, rec);
+    this.cRecs = new Map();
+    for (const [uid, rec] of this.recs) if (rec.zone === 'board') this.cRecs.set(uid, rec);
     this.cMe = c.me;
     this.maxHp = new Map();
     const log = c.log;
-    if (log.length) this.applySnap(log[0].s);
+    await sleep(350);
+    if (log.length) this.applySnap(log[0].s, true);
     await this.wait(1300);
     for (let i = 1; i < log.length; i++) {
       if (this.skip) break;
@@ -815,25 +1046,25 @@ export class GameView {
     const last = log[log.length - 1];
     if (last) this.applySnap(last.s);
     await this.finishCombat(c, foe, hpBefore);
-    // aufräumen: nur echte Brett-Diener bleiben
+    // aufräumen: nur echte Brett-Figuren bleiben
     const keep = new Set(this.me.board.map((u) => u.uid));
-    for (const [uid, rec] of this.cEls) {
+    for (const [uid, rec] of this.cRecs) {
       if (keep.has(uid)) continue;
-      rec.el.style.opacity = '0';
-      setTimeout(() => rec.el.remove(), 400);
-      this.els.delete(uid);
+      rec.el.remove();
+      this.board.remove(uid, 'sink');
+      this.recs.delete(uid);
     }
     for (const uid of keep) {
-      if (!this.cEls.has(uid)) {
-        this.els.delete(uid);
+      if (!this.cRecs.has(uid)) {
+        this.recs.delete(uid);
         continue;
       }
-      const rec = this.cEls.get(uid);
-      rec.el.classList.remove('hurt', 'lunging');
-      this.els.set(uid, rec);
+      const rec = this.cRecs.get(uid);
+      rec.el.classList.remove('hurt');
+      rec.key = null;
+      this.recs.set(uid, rec);
     }
-    // Diener, die im Kampf gestorben sind, kehren zurück
-    this.cEls = null;
+    this.cRecs = null;
     for (const e of this.root.querySelectorAll('.lbe.foe')) e.classList.remove('foe');
   }
 
@@ -841,45 +1072,46 @@ export class GameView {
     return side === this.cMe ? ROW_B : ROW_A;
   }
 
-  applySnap(s) {
-    const want = [];
+  applySnap(s, first = false) {
+    const seen = new Set();
     for (const side of [0, 1]) {
       const xs = rowXs(s[side].length);
       s[side].forEach((u, i) => {
         if (!this.maxHp.has(u.uid)) this.maxHp.set(u.uid, u.hp);
         else this.maxHp.set(u.uid, Math.max(this.maxHp.get(u.uid), u.hp));
-        want.push({ u, side, x: xs[i], y: this.sideRow(side) });
+        let rec = this.cRecs.get(u.uid);
+        const x = xs[i];
+        const y = this.sideRow(side);
+        if (!rec) {
+          const el = makeFigEl(u);
+          this.units.appendChild(el);
+          this.board.add(u.uid, u, x, y, { drop: true });
+          rec = { kind: 'fig', el, u, zone: side === this.cMe ? 'board' : 'foe', x, y };
+          this.cRecs.set(u.uid, rec);
+          if (first) sfx('play');
+        }
+        rec.u = u;
+        rec.x = x;
+        rec.y = y;
+        this.board.setTarget(u.uid, x, y);
+        this.board.update(u.uid, u);
+        this.board.setHologram(u.uid, false);
+        updateFigEl(rec.el, u, { maxHp: this.maxHp.get(u.uid) });
+        rec.el.classList.remove('shop', 'can-buy', 'cant', 'frozen');
+        rec.el.classList.toggle('foe', side !== this.cMe);
+        seen.add(u.uid);
       });
     }
-    const seen = new Set();
-    for (const w of want) {
-      let rec = this.cEls.get(w.u.uid);
-      if (!rec) {
-        const el = makeToken(w.u);
-        this.units.appendChild(el);
-        rec = { el, form: 'token', x: null, y: null, zone: w.side === this.cMe ? 'board' : 'foe', u: w.u };
-        this.cEls.set(w.u.uid, rec);
-        this.place(rec, w.x, w.y, true);
-        el.classList.add('spawn');
-        setTimeout(() => el.classList.remove('spawn'), 700);
-      }
-      updateToken(rec.el, w.u, { combat: true, maxHp: this.maxHp.get(w.u.uid) });
-      rec.u = w.u;
-      if (rec.x !== w.x || rec.y !== w.y) this.place(rec, w.x, w.y);
-      seen.add(w.u.uid);
-    }
-    for (const [uid, rec] of [...this.cEls]) {
-      if (!seen.has(uid)) {
-        this.cEls.delete(uid);
-        rec.el.style.opacity = '0';
-        setTimeout(() => rec.el.remove(), 350);
-      }
+    for (const [uid, rec] of [...this.cRecs]) {
+      if (seen.has(uid)) continue;
+      this.cRecs.delete(uid);
+      rec.el.remove();
+      this.board.remove(uid, 'fade');
     }
   }
 
-  recPos(uid) {
-    const r = this.cEls.get(uid);
-    return r ? [r.x, r.y] : null;
+  screenOf(uid) {
+    return this.board.screen(uid);
   }
 
   floatText(x, y, text, cls = '') {
@@ -889,38 +1121,38 @@ export class GameView {
     d.style.left = `${x}px`;
     d.style.top = `${y}px`;
     this.float.appendChild(d);
-    setTimeout(() => d.remove(), 950);
+    setTimeout(() => d.remove(), 1000);
   }
 
   async projectile(from, to, color = [255, 140, 50]) {
     const p = document.createElement('div');
     p.className = 'proj';
     this.float.appendChild(p);
-    const dur = 300 / settings.speed;
+    const dur = 320 / settings.speed;
     const a = p.animate([{ left: `${from[0]}px`, top: `${from[1]}px` }, { left: `${to[0]}px`, top: `${to[1]}px` }], { duration: dur, easing: 'ease-in', fill: 'forwards' });
     this.fx.beam(from[0], from[1], to[0], to[1], color, 0.3);
     sfx('shot');
-    await settle(a, dur);
+    await Promise.race([a.finished.catch(() => {}), sleep(dur + 80)]);
     p.remove();
   }
 
   async handle(ev, log, i) {
     const sp = settings.speed;
+    const mid = (uid) => {
+      const s = this.screenOf(uid);
+      return s ? [s.x, (s.y + s.top) / 2] : null;
+    };
     switch (ev.t) {
       case 'trigger': {
-        const r = this.cEls.get(ev.uid);
-        if (r) {
-          this.flashEl(r.el, 'trig');
-          this.fx.ring(r.x, r.y, [255, 210, 80], 30, 110, 0.4, 5);
-        }
-        await this.wait(260);
+        this.board.pulse(ev.uid, 0xffd04a, 1.4, 380 / sp);
+        const m = mid(ev.uid);
+        if (m) this.fx.ring(m[0], m[1] + 30, [255, 210, 80], 30, 110, 0.4, 5);
+        await this.wait(280);
         break;
       }
       case 'hero': {
         const port = ev.side === this.cMe ? this.$('.hero') : this.$('.keeper');
         this.flashEl(port, 'glow');
-        port.classList.add('glow');
-        setTimeout(() => port.classList.remove('glow'), 600);
         const [x, y] = ev.side === this.cMe ? HERO : KEEPER;
         this.fx.ring(x, y, [255, 200, 90], 40, 140, 0.5, 6);
         await this.wait(380);
@@ -929,26 +1161,24 @@ export class GameView {
       case 'buff':
       case 'give': {
         this.applySnap(ev.s);
-        const r = this.cEls.get(ev.uid);
-        if (r) {
-          this.flashEl(r.el, 'flash');
-          this.fx.burst(r.x, r.y, ev.kw === 'venom' ? [140, 255, 90] : [255, 220, 120], 10, 150, 2, 0.5);
-        }
+        this.board.pulse(ev.uid, ev.kw === 'venom' ? 0x8dff5c : 0xffd27a, 1.0, 320 / sp);
+        const m = mid(ev.uid);
+        if (m) this.fx.burst(m[0], m[1], ev.kw === 'venom' ? [140, 255, 90] : [255, 220, 120], 10, 150, 2, 0.5);
         sfx('buff');
-        await this.wait(200);
+        await this.wait(220);
         break;
       }
       case 'summon': {
         this.applySnap(ev.s);
-        const r = this.cEls.get(ev.uid);
-        if (r) this.fx.ring(r.x, r.y, [190, 120, 255], 30, 120, 0.4, 5);
+        const s = this.screenOf(ev.uid);
+        if (s) this.fx.ring(s.x, s.y, [190, 120, 255], 30, 130, 0.45, 6);
         sfx('summon');
-        await this.wait(280);
+        await this.wait(320);
         break;
       }
       case 'consume': {
-        const r = this.cEls.get(ev.uid);
-        if (r) this.fx.burst(r.x, r.y, [140, 255, 90], 24, 220);
+        const m = mid(ev.uid);
+        if (m) this.fx.burst(m[0], m[1], [140, 255, 90], 26, 240);
         sfx('venom');
         this.applySnap(ev.s);
         await this.wait(320);
@@ -956,73 +1186,59 @@ export class GameView {
       }
       case 'reborn': {
         this.applySnap(ev.s);
-        const r = this.cEls.get(ev.uid);
-        if (r) {
-          this.fx.ring(r.x, r.y, [150, 190, 255], 20, 150, 0.6, 8);
-          this.floatText(r.x, r.y, 'Wiederkehr', 'shieldtxt');
+        this.board.pulse(ev.uid, 0x8fb0ff, 1.5, 500 / sp);
+        const m = mid(ev.uid);
+        if (m) {
+          this.fx.ring(m[0], m[1], [150, 190, 255], 20, 150, 0.6, 8);
+          this.floatText(m[0], m[1] - 40, 'Wiederkehr', 'shieldtxt');
         }
         sfx('summon');
-        await this.wait(350);
+        await this.wait(380);
         break;
       }
       case 'shot': {
-        const from = typeof ev.from === 'string' ? (Number(ev.from.slice(4)) === this.cMe ? HERO : KEEPER) : this.recPos(ev.from);
-        const to = this.recPos(ev.to);
+        const from = typeof ev.from === 'string' ? (Number(ev.from.slice(4)) === this.cMe ? HERO : KEEPER) : mid(ev.from);
+        const to = mid(ev.to);
         if (from && to && !this.skip) await this.projectile(from, to);
         break;
       }
       case 'attack': {
-        const a = this.cEls.get(ev.from);
-        const t = this.cEls.get(ev.to);
-        if (!a || !t || this.skip) break;
+        if (this.skip || !this.cRecs.get(ev.from) || !this.cRecs.get(ev.to)) break;
         sfx('attack');
-        a.el.classList.add('lunging');
-        const base = a.el.style.transform;
-        const dx = (t.x - a.x) * 0.72;
-        const dy = (t.y - a.y) * 0.72;
-        const hit = `translate(${a.x - 75 + dx}px, ${a.y - 86.5 + dy}px) scale(1.12)`;
-        const anim = a.el.animate([{ transform: base }, { transform: `translate(${a.x - 75 - dx * 0.08}px, ${a.y - 86.5 - dy * 0.08}px) scale(1.08)`, offset: 0.35 }, { transform: hit }], { duration: 380 / sp, easing: 'cubic-bezier(.5,0,.9,.5)', fill: 'forwards' });
-        await settle(anim, 380 / sp);
-        // Treffer sofort zeigen, dann zurück
+        await this.board.lunge(ev.from, ev.to, 400 / sp);
         const next = log[i + 1];
         if (next && next.t === 'hit') {
           this.showHits(next);
           next.done = true;
         }
-        const back = a.el.animate([{ transform: hit }, { transform: base }], { duration: 260 / sp, easing: 'ease-out' });
-        anim.cancel();
-        back.finished.then(() => a.el.classList.remove('lunging')).catch(() => {});
-        await this.wait(330);
+        this.board.lungeBack(ev.from, 280 / sp);
+        await this.wait(300);
         break;
       }
       case 'hit': {
         if (!ev.done) this.showHits(ev);
-        await this.wait(120);
+        await this.wait(140);
         break;
       }
       case 'death': {
         for (const uid of ev.uids) {
-          const r = this.cEls.get(uid);
-          if (!r) continue;
-          this.fx.shards(r.x, r.y, [200, 180, 160], 14);
-          this.fx.burst(r.x, r.y, [255, 90, 40], 26, 300, 3, 0.8);
-          r.el.animate([{ opacity: 1, filter: 'brightness(1)' }, { opacity: 0, filter: 'brightness(3) blur(3px)', transform: `${r.el.style.transform} scale(.6) rotate(8deg)` }], { duration: 420 / sp, fill: 'forwards' });
+          const rec = this.cRecs.get(uid);
+          if (!rec) continue;
+          const m = mid(uid);
+          if (m) {
+            this.fx.shards(m[0], m[1], [200, 180, 160], 16);
+            this.fx.burst(m[0], m[1], [255, 90, 40], 28, 300, 3, 0.8);
+          }
+          rec.el.remove();
+          this.cRecs.delete(uid);
+          this.board.remove(uid, 'die');
         }
         sfx('death');
-        await this.wait(430);
-        for (const uid of ev.uids) {
-          const r = this.cEls.get(uid);
-          if (r) {
-            r.el.remove();
-            this.cEls.delete(uid);
-          }
-        }
+        await this.wait(520);
         this.applySnap(ev.s);
         await this.wait(120);
         break;
       }
-      case 'end':
-        break;
       default:
         break;
     }
@@ -1033,23 +1249,25 @@ export class GameView {
     let shield = false;
     let venom = false;
     for (const h of ev.hits) {
-      const r = this.cEls.get(h.uid) || null;
-      const pos = r ? [r.x, r.y] : null;
-      if (!pos) continue;
+      const s = this.screenOf(h.uid);
+      if (!s) continue;
+      const mx = s.x;
+      const my = (s.y + s.top) / 2;
       if (h.pop) {
         shield = true;
-        this.fx.shards(pos[0], pos[1], [255, 215, 120], 22);
-        this.fx.ring(pos[0], pos[1], [255, 215, 120], 60, 130, 0.45, 8);
-        this.floatText(pos[0], pos[1] - 20, 'Schild!', 'shieldtxt');
+        this.fx.shards(mx, my, [255, 215, 120], 26);
+        this.fx.ring(mx, my, [255, 215, 120], 50, 140, 0.45, 8);
+        this.floatText(mx, s.top - 10, 'Schild zerbrochen', 'shieldtxt');
       } else {
-        this.floatText(pos[0], pos[1], `-${h.dmg}`, h.venom ? '' : '');
-        this.fx.burst(pos[0], pos[1], [255, 120, 50], 14, 240, 2.5, 0.5);
+        this.floatText(mx, my, `-${h.dmg}`);
+        this.fx.burst(mx, my, [255, 120, 50], 16, 260, 2.5, 0.5);
+        this.board.shake(h.uid);
+        this.board.pulse(h.uid, 0xff2a1a, 1.4, 260);
         if (h.venom) {
           venom = true;
-          this.fx.burst(pos[0], pos[1], [140, 255, 90], 26, 260, 3, 0.7);
-          this.floatText(pos[0], pos[1] + 40, 'Toxin', 'venomtxt');
+          this.fx.burst(mx, my, [140, 255, 90], 26, 260, 3, 0.7);
+          this.floatText(mx, my + 44, 'Toxin', 'venomtxt');
         }
-        if (r) this.flashEl(r.el, 'hitshake');
       }
     }
     this.fx.shake(6, 0.2);
@@ -1070,10 +1288,11 @@ export class GameView {
     }
     const from = iWon ? HERO : KEEPER;
     const to = iWon ? KEEPER : HERO;
-    // Überlebende schlagen auf den Helden ein
-    const survivors = [...this.cEls.values()].filter((r) => (iWon ? r.y === ROW_B : r.y === ROW_A));
-    for (const r of survivors.slice(0, 4)) {
-      this.fx.beam(r.x, r.y, to[0], to[1], iWon ? [255, 170, 60] : [255, 50, 30], 0.35);
+    const winRow = iWon ? ROW_B : ROW_A;
+    for (const rec of [...this.cRecs.values()].filter((r) => r.y === winRow).slice(0, 4)) {
+      const s = this.screenOf(rec.u.uid);
+      if (s) this.fx.beam(s.x, (s.y + s.top) / 2, to[0], to[1], iWon ? [255, 170, 60] : [255, 50, 30], 0.35);
+      this.board.pulse(rec.u.uid, iWon ? 0xffb347 : 0xff3a2a, 1.2, 400);
       await sleep(90);
     }
     await this.projectile(from, to, iWon ? [255, 170, 60] : [255, 50, 30]);
@@ -1082,9 +1301,7 @@ export class GameView {
     sfx('heroHit');
     this.floatText(to[0], to[1] - 20, `-${c.damage}`);
     const port = iWon ? this.$('.keeper') : this.$('.hero');
-    port.classList.remove('hit');
-    void port.offsetWidth;
-    port.classList.add('hit');
+    this.flashEl(port, 'hit');
     if (iWon && foe) port.querySelector('.hp-gem span').textContent = Math.max(0, hpBefore[foe.idx] - c.damage);
     if (!iWon) this.$('.hero .hp-gem span').textContent = this.me.hp;
     await sleep(500);
@@ -1093,3 +1310,5 @@ export class GameView {
     await sleep(2000);
   }
 }
+
+export { ICONS };

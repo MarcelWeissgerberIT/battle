@@ -33,6 +33,7 @@ class App {
     this.oy = (vh - H * s) / 2;
     this.stage.style.transform = `translate(${this.ox}px, ${this.oy}px) scale(${s})`;
     this.fx?.resize(s);
+    this.onResize?.(s);
   }
 
   toStage(e) {
@@ -224,6 +225,7 @@ class App {
         <div class="row"><label>Effekte</label><input type="range" min="0" max="1" step="0.05" value="${settings.sfx}" data-k="sfx"></div>
         <div class="row"><label>Kampftempo</label>${seg('speed', [[1, '1×'], [2, '2×'], [3, '3×']])}</div>
         <div class="row"><label>Zugtimer</label>${seg('timer', [[false, 'Aus'], [true, 'An']])}</div>
+        <div class="row"><label>Tipps</label>${seg('tips', [[true, 'An'], [false, 'Aus']])}</div>
         <div class="row"><label>Anzeige</label><button class="ghostbtn" data-p="fullscreen">Vollbild umschalten</button></div>
         <div class="row"><label>Intro</label><button class="ghostbtn" data-p="intro">Intro ansehen</button></div>
         ${inGame ? `<div class="row" style="margin-top:40px;gap:20px"><button class="plate small" data-p="resume">Weiter</button><button class="plate small" data-p="help">Anleitung</button><button class="plate small" data-p="quit">Hauptmenü</button></div>` : ''}
@@ -238,6 +240,7 @@ class App {
         saveSettings();
         for (const x of o.querySelectorAll(`[data-k=${k}]`)) x.classList.toggle('on', x === b);
         if (k === 'timer') this.game?.startTimer();
+        if (k === 'tips') this.game?.updateCoach();
       } else if (a === 'fullscreen') this.toggleFullscreen();
       else if (a === 'intro') { this.closePanel(); this.intro(); }
       else if (a === 'resume') this.closePanel();

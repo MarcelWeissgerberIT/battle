@@ -160,21 +160,24 @@ def render_card():
     begin(460, 620, 3.1)
     lights(1.2)
     body = prism('Body', rect_pts(-1.1, -1.5, 1.1, 1.5, 0.16), 0, 0.06, IRON(), bevel=0.02)
-    cutter = prism('Cut', rect_pts(-0.98, -0.06, 0.98, 1.38, 0.1), -0.2, 0.3, IRON(), bevel=0)
+    cutter = prism('Cut', rect_pts(-0.98, -0.02, 0.98, 1.38, 0.1), -0.2, 0.3, IRON(), bevel=0)
     cutter.hide_render = True
     mod = body.modifiers.new('Cut', 'BOOLEAN')
     mod.operation = 'DIFFERENCE'
     mod.object = cutter
     mod.solver = 'EXACT'
     body.modifiers.move(1, 0)
-    poly_ring('WinRim', rect_pts(-1.01, -0.09, 1.01, 1.41, 0.12), rect_pts(-0.98, -0.06, 0.98, 1.38, 0.1), 0.03,
+    poly_ring('WinRim', rect_pts(-1.01, -0.05, 1.01, 1.41, 0.12), rect_pts(-0.98, -0.02, 0.98, 1.38, 0.1), 0.03,
               0.085, BRASS(), bevel=0.008)
-    prism('Banner', rect_pts(-1.06, -0.3, 1.06, 0.02, 0.1), 0.06, 0.11, GUN(), bevel=0.012)
-    poly_ring('BannerNeon', rect_pts(-1.0, -0.26, 1.0, -0.02, 0.08), rect_pts(-0.985, -0.245, 0.985, -0.035, 0.07),
-              0.105, 0.115, emissive('NeonC', (1, 0.5, 0.12), 5), bevel=0)
-    prism('Text', rect_pts(-0.96, -1.38, 0.96, -0.4, 0.08), 0.055, 0.07, glass_dark('TextG', (0.03, 0.03, 0.035)),
+    # Namensplatte für zwei Zeilen
+    prism('Plate', rect_pts(-1.06, -0.74, 1.06, 0.04, 0.12), 0.06, 0.11, GUN(), bevel=0.012)
+    poly_ring('PlateNeon', rect_pts(-1.0, -0.68, 1.0, -0.02, 0.1), rect_pts(-0.985, -0.665, 0.985, -0.035, 0.09),
+              0.11, 0.12, emissive('NeonC', (1, 0.5, 0.12), 5), bevel=0)
+    prism('PlateFace', rect_pts(-0.985, -0.665, 0.985, -0.035, 0.09), 0.11, 0.116,
+          glass_dark('PlateG', (0.03, 0.022, 0.016)), bevel=0.006)
+    prism('Text', rect_pts(-0.96, -1.4, 0.96, -0.84, 0.08), 0.055, 0.07, glass_dark('TextG', (0.03, 0.03, 0.035)),
           bevel=0.01)
-    for x, y in ((-0.98, 1.38), (0.98, 1.38), (-0.98, -1.38), (0.98, -1.38)):
+    for x, y in ((-0.98, 1.38), (0.98, 1.38), (-0.98, -1.4), (0.98, -1.4)):
         bolt('B', x, y, 0.06, 0.035, BRASS(), h=0.02)
     render_to(f'{OUT}/card.png')
 

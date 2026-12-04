@@ -4,3 +4,5 @@ assets-src/
 .DS_Store
 tools/art/results.txt
 tools/art/job-ids.json
+tools/art/fig-ref-jobs.json
+tools/art/meshy-jobs.txt

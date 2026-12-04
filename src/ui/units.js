@@ -21,6 +21,10 @@ export const ICONS = {
   up: '<path d="M12 3l8 9h-5v9H9v-9H4z"/>',
   gear: '<path d="M10 2h4l.6 3 2.2 1 2.6-1.7 2.8 2.8-1.7 2.6 1 2.2 3 .6v4l-3 .6-1 2.2 1.7 2.6-2.8 2.8-2.6-1.7-2.2 1-.6 3h-4l-.6-3-2.2-1-2.6 1.7-2.8-2.8 1.7-2.6-1-2.2-3-.6v-4l3-.6 1-2.2L2.8 6.6l2.8-2.8 2.6 1.7 2.2-1zM12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z"/>',
   close: '<path d="M5 3l7 7 7-7 2 2-7 7 7 7-2 2-7-7-7 7-2-2 7-7-7-7z"/>',
+  taunt: '<path d="M12 1l10 3.5v7c0 6-4.5 11-10 13.5C6.5 22.5 2 17.5 2 11.5v-7z"/>',
+  shieldk: '<path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 3a7 7 0 1 1 0 14 7 7 0 0 1 0-14z"/>',
+  coin: '<circle cx="12" cy="12" r="10"/>',
+  hand: '<path d="M9 2a2 2 0 0 1 2 2v7h1V3a2 2 0 1 1 4 0v8h1V5a2 2 0 1 1 4 0v10c0 4-3 8-8 8s-8-3-9-6l-2-5a2 2 0 0 1 3.5-2L7 12V4a2 2 0 0 1 2-2z"/>',
 };
 
 export const svg = (name, cls = '') =>
@@ -53,7 +57,8 @@ export function makeToken(u) {
     <div class="u-badges"></div>
     <div class="gem atk"><img src="${ui('gem_atk.png')}" alt="" draggable="false"><span></span></div>
     <div class="gem hp"><img src="${ui('gem_hp.png')}" alt="" draggable="false"><span></span></div>
-    <div class="u-tier"></div>`;
+    <div class="u-tier"></div>
+    <div class="u-price"><img src="${ui('coin.png')}" alt=""><span>3</span></div>`;
   el._s = {};
   updateToken(el, u);
   return el;
@@ -101,7 +106,7 @@ function pop(gem, up) {
   gem.classList.add(up ? 'up' : 'down');
 }
 
-// ---------- Karte ----------
+// ---------- Karte (Hand) ----------
 export function makeCard(u) {
   const el = document.createElement('div');
   el.dataset.uid = u.uid;
@@ -111,9 +116,8 @@ export function makeCard(u) {
     el.innerHTML = `
       <div class="c-art" style="background-image:url(${art(u.id)})"></div>
       <img class="c-frame" src="${ui('card.png')}" alt="" draggable="false">
-      <div class="c-name">${d.name}</div>
-      <div class="c-text"><span>${spellText(u)}</span></div>
-      <div class="c-tribe">Belohnung</div>`;
+      <div class="c-name"><span>${d.name}</span></div>
+      <div class="c-tribe">Stufe ${ROMAN[u.tier]} entdecken</div>`;
     return el;
   }
   const d = UNIT_BY_ID[u.id];
@@ -124,9 +128,9 @@ export function makeCard(u) {
     <div class="c-art" style="background-image:url(${art(u.id)})"></div>
     <div class="u-shine c-shine"></div>
     <img class="c-frame" src="${ui('card.png')}" alt="" draggable="false">
-    <div class="c-name"></div>
-    <div class="c-text"></div>
+    <div class="c-name"><span></span></div>
     <div class="c-tribe"></div>
+    <div class="c-icons"></div>
     <div class="c-tierpip"></div>
     <div class="gem atk"><img src="${ui('gem_atk.png')}" alt="" draggable="false"><span></span></div>
     <div class="gem hp"><img src="${ui('gem_hp.png')}" alt="" draggable="false"><span></span></div>`;
@@ -139,10 +143,12 @@ export function updateCard(el, u) {
   if (u.kind === 'spell') return;
   const d = UNIT_BY_ID[u.id];
   el.classList.toggle('golden', !!u.golden);
-  el.querySelector('.c-name').textContent = d.name;
-  el.querySelector('.c-text').innerHTML = `<span>${richText(unitText(d, u.golden), u)}</span>`;
+  el.querySelector('.c-name span').textContent = d.name;
   el.querySelector('.c-tribe').textContent = TRIBES[d.tribe].name;
   el.querySelector('.c-tierpip').textContent = ROMAN[d.tier];
+  el.querySelector('.c-icons').innerHTML = badgesFor(u, d).concat(d.tags?.includes('battlecry') ? ['battlecry'] : [])
+    .concat(u.kw.taunt ? ['taunt'] : []).concat(u.kw.shield ? ['shieldk'] : []).concat(d.kw?.includes('magnetic') ? ['magnetic'] : [])
+    .map((n) => `<i class="bd bd-${n}">${svg(n)}</i>`).join('');
   el.querySelector('.gem.atk span').textContent = u.atk;
   el.querySelector('.gem.hp span').textContent = u.hp;
 }
