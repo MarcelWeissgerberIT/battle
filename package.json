@@ -7,7 +7,7 @@
     "dev": "vite --host",
     "build": "vite build",
     "preview": "vite preview --host",
-    "test": "node --test tests/",
+    "test": "node --test tests/*.test.mjs",
     "art": "zsh tools/art/process.sh"
   },
   "devDependencies": {
